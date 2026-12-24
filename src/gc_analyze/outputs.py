@@ -18,11 +18,20 @@ from .coverage import UNPARSED_WARNING_THRESHOLD_PCT
 from .findings import Status, build_diagnosis, build_findings, overall_status
 from .html_report import clean_section, log_name_cleaner, render_html
 from .markdown import render_brief_markdown, render_markdown
-from .models import CandidateCoverage, FileCoverage, Finding, GCSummary, JVMRestart, SegmentInfo
+from .models import (
+    CandidateCoverage,
+    FileCoverage,
+    Finding,
+    GCSummary,
+    JVMRestart,
+    SegmentInfo,
+    Story,
+)
 from .pipeline import AnalysisResult
 from .report import ReportContext, Section, build_sections
+from .story import build_story
 
-REPORT_SCHEMA_VERSION = 2
+REPORT_SCHEMA_VERSION = 3
 
 
 class ReportDocument(BaseModel):
@@ -42,6 +51,7 @@ class ReportDocument(BaseModel):
     status: Status
     exit_code: int
     diagnosis: str
+    story: Story | None  # linked findings, when the log shows a chain
     findings: list[Finding]
     summary: GCSummary
     comparison_label: str
@@ -97,6 +107,7 @@ class AnalysisReport:
             status=overall_status(self.findings),
             exit_code=self.exit_code,
             diagnosis=build_diagnosis(result.summary, self.findings, result.coverage),
+            story=build_story(result.summary, self.findings, result.events),
             findings=self.findings,
             summary=result.summary,
             comparison_label=result.comparison_label,

@@ -12,6 +12,7 @@ BRIEF_SECTION_IDS: tuple[str, ...] = (
     "header",
     "unparsed",
     "diagnosis",
+    "story",
     "summary",
     "findings",
     "timeline",
@@ -216,7 +217,7 @@ def render_brief_markdown(sections: list[Section], generated: datetime | None = 
         if len(text.encode()) <= BRIEF_MAX_BYTES:
             return text
     for kept in (
-        {"header", "summary", "findings", "diagnosis", "coverage", "segments"},
+        {"header", "summary", "findings", "diagnosis", "story", "coverage", "segments"},
         {"header", "summary", "findings"},
     ):
         text = render_markdown(

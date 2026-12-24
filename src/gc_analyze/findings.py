@@ -34,6 +34,7 @@ from .models import (
     GCEvent,
     GCSummary,
     HealthWarning,
+    PauseChange,
 )
 from .parsers import parse_unified_prefix_times, to_float
 
@@ -91,7 +92,7 @@ def _when(event: GCEvent) -> str:
     return format_time(event.timestamp, event.wall_clock, event.uptime_seconds)
 
 
-def _floor_when(point: FloorPoint) -> str:
+def floor_when(point: FloorPoint) -> str:
     return format_time(point.timestamp, point.wall_clock, point.uptime_seconds)
 
 
@@ -264,6 +265,7 @@ def build_findings(
                     "restart records, the host journal and JVM crash logs"
                 ),
                 role="symptom" if exhausted else "",
+                code="log_ends",
             )
         )
 
@@ -308,6 +310,7 @@ def build_findings(
                     "responsible"
                 ),
                 role="symptom",
+                code="pause_share",
             )
         )
 
@@ -349,6 +352,7 @@ def build_findings(
                 ),
                 source=inspect_source + (f"; {source}" if source else ""),
                 role="cause",
+                code="heap_occupancy",
             )
         )
 
@@ -414,6 +418,7 @@ def build_findings(
                 action=action,
                 source="; ".join(dict.fromkeys(full_gc_sources)),
                 role="cause" if struggling else "symptom",
+                code="full_gc",
             )
         )
 
@@ -468,8 +473,8 @@ def build_findings(
                 severity="warning",
                 title="Post-GC occupancy jumped between comparable collections",
                 when=(
-                    f"{_floor_when(trend.step_change.before)} to "
-                    f"{_floor_when(trend.step_change.after)}"
+                    f"{floor_when(trend.step_change.before)} to "
+                    f"{floor_when(trend.step_change.after)}"
                     if trend.step_change
                     else ""
                 ),
@@ -483,6 +488,7 @@ def build_findings(
                 ),
                 source=inspect_source,
                 role="cause",
+                code="live_set_step",
             )
         )
     if (taken := warnings.claim("live_set_growing")) and trend.slope_mb_per_hour is not None:
@@ -494,7 +500,7 @@ def build_findings(
                     f"{trend.measurement.capitalize()} is rising "
                     f"{format_mb_per_hour(trend.slope_mb_per_hour)}"
                 ),
-                when=f"{_floor_when(floors[0])} to {_floor_when(floors[-1])}",
+                when=f"{floor_when(floors[0])} to {floor_when(floors[-1])}",
                 evidence=list(summary.leak.evidence),
                 confidence="high"
                 if trend.measurement == "post-Full-GC heap occupancy"
@@ -509,6 +515,7 @@ def build_findings(
                 ),
                 source=inspect_source,
                 role="cause",
+                code="live_set_growing",
             )
         )
 
@@ -580,6 +587,7 @@ def build_findings(
                 action=action,
                 source=_sources(*pause_advice),
                 role="symptom",
+                code="long_pauses",
             )
         )
     elif (
@@ -953,6 +961,11 @@ def build_findings(
             )
         )
 
+    findings += [
+        _pause_change_finding(change, summary.thresholds.pause_warning_seconds / 2)
+        for change in summary.pause_changes
+    ]
+
     # ---- warnings no builder above explains
     findings += [Finding(severity=_severity([w]), title=w.text) for w in warnings.left]
 
@@ -1039,6 +1052,66 @@ def build_findings(
     return findings
 
 
+def _pause_change_finding(change: PauseChange, worrying_seconds: float) -> Finding:
+    """When pauses of one kind became longer or shorter for good.
+
+    A warning only when they became longer, now last at least ``worrying_seconds`` (half the
+    P99 warning limit), and a daily pattern cannot explain it.
+    """
+    began = format_time(change.began, change.wall_clock, change.uptime_seconds)
+    block = f"{change.pauses_per_block} {change.kind} pauses"
+    evidence = [
+        (
+            f"Typical {change.kind} pause"
+            if measure.name == "typical"
+            else f"Slowest of every {block}, typically"
+        )
+        + f": {format_pause(measure.before_seconds)} before, "
+        f"{format_pause(measure.after_seconds)} after"
+        for measure in change.measures
+    ]
+    heap_before, heap_after = change.heap_before_gc_kb
+    if heap_before and heap_after:
+        evidence.append(
+            f"Heap in use when they start: {_size(heap_before)} before, {_size(heap_after)} after"
+        )
+    rate_before, rate_after = change.pauses_per_hour
+    if rate_before and rate_after:
+        evidence.append(f"How often they run: {rate_before:.1f} per hour, then {rate_after:.1f}")
+    shortest_side = min(change.hours_before, change.hours_after)
+    covers_days = shortest_side >= DAILY_PATTERN_HOURS
+    if not covers_days:
+        evidence.append(
+            f"One side of the change covers only {format_duration(shortest_side * 3600)}, so a "
+            "daily load pattern could also explain it"
+        )
+    elif shortest_side < WEEKLY_PATTERN_HOURS:
+        evidence.append(
+            "The log is too short to rule out a weekly pattern, such as weekends or holidays"
+        )
+    slowest_now = max(measure.after_seconds for measure in change.measures)
+    only_slowest = all(measure.name == "slowest" for measure in change.measures)
+    return Finding(
+        severity="warning"
+        if change.is_worse and covers_days and slowest_now >= worrying_seconds
+        else "info",
+        title=f"{'The slowest ' if only_slowest else ''}{change.kind} pauses became "
+        f"{'longer' if change.is_worse else 'shorter'} from about {began}",
+        when=f"from about {began}",
+        evidence=evidence,
+        confidence="medium" if covers_days else "low",
+        action=(
+            "Look for what changed around that time: a deployment or configuration change, a "
+            "different load, or another process competing for the host's CPU. If the heap and "
+            "the pause rate above stayed the same, look outside the Java heap first"
+        ),
+        code="pause_change",
+    )
+
+
+# A log must cover this much on both sides of a change to rule out a daily load pattern
+DAILY_PATTERN_HOURS = 24.0
+WEEKLY_PATTERN_HOURS = 7 * 24.0
 # G1 marking cycles this frequent (per hour) are reported even without a health warning
 FREQUENT_MARKING_CYCLES_PER_HOUR = 6.0
 # Heap-after-GC above this with no cleaning collection gets the "live set unknown" note
@@ -1061,8 +1134,8 @@ def build_diagnosis(
     if step is not None:
         parts.append(
             f"Post-GC occupancy jumped from {_size(step.before.value_kb)} to "
-            f"{_size(step.after.value_kb)} between {_floor_when(step.before)} and "
-            f"{_floor_when(step.after)}"
+            f"{_size(step.after.value_kb)} between {floor_when(step.before)} and "
+            f"{floor_when(step.after)}"
         )
     elif summary.leak.verdict == "growing" and trend.slope_mb_per_hour is not None:
         parts.append(

@@ -45,6 +45,7 @@ from .models import (
     SegmentInfo,
 )
 from .restarts import build_restart_table, summarize_restarts
+from .story import build_story, refer_to_actions
 
 GC_ANALYZE_THEME = Theme(
     {
@@ -1382,7 +1383,21 @@ def build_sections(ctx: ReportContext) -> list[Section]:
     # 1. What is wrong, ranked, with evidence and action
     findings = report_findings(ctx)
     status_style = determine_overall_status(findings)[1]
-    if diagnosis := build_diagnosis(s, findings, ctx.coverage):
+    story = build_story(s, findings, ctx.events)
+    if story is not None:
+        numbered = [f"{number}. {step}" for number, step in enumerate(story.steps, start=1)]
+        out.append(
+            Section(
+                id="story",
+                title="What Happened",
+                kind="text",
+                text="\n".join(numbered),
+                style=status_style,
+            )
+        )
+        out.append(Section(id="actions", title="What to Do", kind="bullets", items=story.actions))
+        findings = [refer_to_actions(finding, story, s) for finding in findings]
+    elif diagnosis := build_diagnosis(s, findings, ctx.coverage):
         out.append(
             Section(
                 id="diagnosis", title="Diagnosis", kind="text", text=diagnosis, style=status_style

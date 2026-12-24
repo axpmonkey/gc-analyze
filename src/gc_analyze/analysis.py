@@ -11,6 +11,7 @@ from itertools import pairwise
 from statistics import mean, median
 from typing import Literal
 
+from .changes import find_pause_changes
 from .models import (
     GC_KINDS,
     CMSMetrics,
@@ -2270,6 +2271,9 @@ def build_comprehensive_summary(
         period_stats=period_stats,
         jvm_heap_config=jvm_heap_config,
         thresholds=thresholds,
+    )
+    summary.pause_changes = find_pause_changes(
+        latest_events, warmup_seconds=thresholds.warmup_seconds
     )
     summary.live_set_bound = compute_live_set_bound(latest_events, floor_heap, thresholds)
     summary.leak = assess_leak(summary, thresholds)

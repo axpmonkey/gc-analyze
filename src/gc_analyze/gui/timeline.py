@@ -155,6 +155,7 @@ class Timeline(QWidget):
     """Stacked, linked plots of one ``TimelineData``."""
 
     pause_described = Signal(str)
+    range_changed = Signal()
 
     def __init__(self, theme: Theme, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -361,6 +362,17 @@ class Timeline(QWidget):
         finally:
             self._syncing = False
         self._fit_heights()
+        self.range_changed.emit()
+
+    def zoomed_range(self) -> tuple[float, float] | None:
+        """The part of the log on screen, or None when all of it is."""
+        if self.data is None:
+            return None
+        low, high = self.visible_range()
+        start, end = max(low, self.data.start), min(high, self.data.end)
+        if end <= start or (start == self.data.start and end == self.data.end):
+            return None
+        return start, end
 
     def _range_changed(self, _view: object, window: tuple[float, float]) -> None:
         self.set_visible_range(window[0], window[1])

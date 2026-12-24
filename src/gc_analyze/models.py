@@ -620,6 +620,15 @@ class Finding(BaseModel):
     source: str = ""  # documentation the action restates
     # "cause": what went wrong first; "symptom": what followed from it; "": unrelated
     role: Literal["cause", "symptom", ""] = ""
+    code: str = ""  # stable name of the kinds of finding a story can link
+
+
+class Story(BaseModel):
+    """Linked findings told once: the steps from cause to effect, and one list of actions."""
+
+    steps: list[str]
+    actions: list[str]
+    finding_codes: list[str]  # the findings it covers
 
 
 class TimelineBucket(BaseModel):
@@ -855,6 +864,37 @@ class PauseClustering(BaseModel):
     last: PauseMoment | None = None
 
 
+class PauseChangeMeasure(BaseModel):
+    """One figure per block of pauses, before and after a change (medians over the blocks)."""
+
+    name: Literal["typical", "slowest"]  # the block's median, or its longest pause
+    before_seconds: float
+    after_seconds: float
+
+
+class PauseChange(BaseModel):
+    """A lasting change in how long one kind of pause takes."""
+
+    kind: str
+    began: datetime  # first pause of the first block after the change
+    wall_clock: bool
+    uptime_seconds: float | None = None
+    pauses_before: int
+    pauses_after: int
+    pauses_per_block: int
+    hours_before: float
+    hours_after: float
+    measures: list[PauseChangeMeasure]
+    # (before, after) the change, for telling a fuller heap or more load from other causes
+    heap_before_gc_kb: tuple[int | None, int | None] = (None, None)
+    pauses_per_hour: tuple[float | None, float | None] = (None, None)
+
+    @property
+    def is_worse(self) -> bool:
+        """Pauses became longer."""
+        return all(m.after_seconds > m.before_seconds for m in self.measures)
+
+
 class RunHeapPeak(BaseModel):
     """Peak heap after a collecting pause in one JVM run, against that run's max heap."""
 
@@ -1001,6 +1041,8 @@ class GCSummary(BaseModel):
     # Health warnings and data-quality notes, kept apart. ``warnings`` holds the same
     # warnings as ``health_warnings`` as "WARNING: ..."/"CRITICAL: ..." lines.
     health_warnings: list[HealthWarning] = Field(default_factory=list)
+    # Lasting changes in pause length (the latest run, when several are analyzed)
+    pause_changes: list[PauseChange] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     data_notes: list[str] = Field(default_factory=list)
 

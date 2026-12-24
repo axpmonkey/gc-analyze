@@ -16,7 +16,7 @@ a restart.*
 It gives you:
 
 - **Findings**, each with its evidence, a confidence level and, where there is one, a suggested
-  action.
+  action. Related findings are linked into one short account of what led to what.
 - **An interactive timeline** of heap use, pauses, Full GCs and JVM restarts.
 - **Reports** as a web page, Markdown or JSON.
 
@@ -28,7 +28,7 @@ collector. Logs are analyzed on your own computer and are never uploaded. You do
 | | Best for | You need |
 |---|---|---|
 | [**Windows program**](#windows-program) | Most people: open a log, explore the timeline, export a report | 64-bit Windows 10 (1809 or later) or Windows 11 |
-| [**Terminal, with uv**](#run-from-a-terminal-with-uv) | macOS and Linux, scripts, monitoring, time windows and custom limits | [uv](https://docs.astral.sh/uv/) |
+| [**Terminal, with uv**](#run-from-a-terminal-with-uv) | macOS and Linux, scripts, monitoring and custom limits | [uv](https://docs.astral.sh/uv/) |
 
 Both use the same analysis, so with the same settings they reach the same conclusions. The
 [window can also be installed with uv](#the-window-on-macos-linux-or-windows) on macOS and Linux.
@@ -86,7 +86,7 @@ longest pause, the share of time paused and any GC lines that were not understoo
 | **Memory** | How full did the heap and each space get? Is memory use rising? |
 | **Events** | What are the details of each pause? Click a heading to sort; double-click a pause to see it on the timeline. |
 
-![The Summary tab: a Critical status, a one-line diagnosis, and findings that each list evidence, confidence, a suggested action and references.](docs/images/summary-tab.png)
+![The Summary tab: a Critical status, what happened in numbered steps, what to do, and then each finding with its evidence.](docs/images/summary-tab.png)
 
 ### Use the timeline
 
@@ -111,6 +111,17 @@ after collections that clear out the old generation. It is the best sign in a GC
 memory the application really holds. With some collectors it measures the old generation only, and
 the switch is then named for that.
 
+### Analyze part of the log
+
+Zoom in on an incident, then choose **Analyze this range**. Every tab, the status and the exported
+report then cover only the time on screen, and the line at the top starts with **Only** and that
+range. **Back to whole log** returns to the full analysis.
+
+- When the log covers the same hours one day earlier, **Summary** compares the two.
+- A short range can leave out what a finding needs. A memory trend, for example, needs at least
+  three samples over an hour. Read the whole log before you decide that a problem is absent.
+- The log needs dates. The button stays grey for a log with JVM uptime only.
+
 ### JVM restarts
 
 When a log covers more than one run of the JVM, the window opens the latest one. Use **JVM run** to
@@ -121,7 +132,8 @@ a restart can and cannot tell you.
 
 ### Export a report
 
-Choose **Export report** (Ctrl+S). The report covers the JVM run on screen.
+Choose **Export report** (Ctrl+S). The report covers the JVM run and
+the time range you are analyzing.
 
 | Format | Use it for |
 |---|---|
@@ -130,7 +142,7 @@ Choose **Export report** (Ctrl+S). The report covers the JVM run on screen.
 | **Markdown** (`.md`) | Tickets and wikis; has every table row. |
 | **JSON** (`.json`) | Scripts and dashboards. |
 
-![The web page report: status and diagnosis at the top, then a picture of heap use and pauses over time.](docs/images/web-report.png)
+![The web page report: status, what happened and what to do at the top, then a picture of heap use and pauses over time.](docs/images/web-report.png)
 
 The ending of the file name decides the format, so check that it matches the format you chose.
 
@@ -143,10 +155,29 @@ format, even in the web page without file names.
 The window always uses the `server` pause limits and the default thresholds. Use
 [the terminal](#run-from-a-terminal-with-uv) to:
 
-- analyze only a time window (`--start`, `--end`)
+- analyze a time window given as exact times (`--start`, `--end`)
 - use the limits for batch work (`--workload batch`) or your own heap limits
 - supply a maximum heap or JVM start time that the log does not record
 - export every pause as JSON Lines, or run the analysis from a script or monitoring check
+
+## Read the findings
+
+**What Happened** appears when the log shows both ends of a chain: memory that stays in use after
+collections, and Full GCs that ran because the heap was short of room. It lists the steps in order,
+and **What to Do** gives the advice once. Each step restates a measurement. The order is how a heap
+runs out of room; it does not prove what the application did. The separate findings follow, with
+their evidence.
+
+**Pauses became longer** (or shorter) reports a lasting change in one kind of pause, with the time
+it began and the figures before and after.
+
+- It compares both the typical and the slowest pauses, and leaves out the first 10 minutes of JVM
+  uptime.
+- It needs at least 120 pauses of that kind, a change of at least 1.5 times and 0.05 s, and a
+  difference that holds in nearly all of the log on each side. A short spike does not count.
+- It is a warning only when pauses became longer, now reach half the P99 warning limit, and the log
+  covers at least 24 hours on each side. Otherwise it is information.
+- The finding says so when a daily or weekly load pattern could also explain the change.
 
 ## Work through a problem
 
@@ -208,7 +239,7 @@ Three habits prevent wrong conclusions:
    Without Git, install a release from its zip file instead:
 
    ```sh
-   uv tool install https://github.com/axpmonkey/gc-analyze/archive/refs/tags/v7.1.1.zip
+   uv tool install https://github.com/axpmonkey/gc-analyze/archive/refs/tags/v7.2.0.zip
    ```
 
    uv selects a supported Python (3.14 or 3.15) and downloads it if none is installed.
@@ -405,7 +436,7 @@ gc-analyze analyze gc.log --json gc-report.json
 gc-analyze analyze gc.log --json - | jq .status
 ```
 
-The JSON holds the status, exit code, diagnosis, findings, all summary figures, the JVM runs,
+The JSON holds the status, exit code, diagnosis, linked story, findings, all summary figures, the JVM runs,
 and the parsing coverage. Each percentage sits next to a field that names what it is a
 percentage of, such as `heap.max_heap_source`. `schema_version` changes whenever the layout
 changes. With `--json -`, only the JSON goes to standard output; status messages go to standard

@@ -258,7 +258,9 @@ def render_html(
         else ""
     )
     diagnosis = f"<p>{_text(by_id['diagnosis'].text, clean)}</p>" if "diagnosis" in by_id else ""
-    rest = [s for s in sections if s.id not in {"header", "unparsed", "diagnosis"}]
+    first = "".join(_section(by_id[name], clean) for name in ("story", "actions") if name in by_id)
+    placed = {"header", "unparsed", "diagnosis", "story", "actions"}
+    rest = [section for section in sections if section.id not in placed]
     return (
         '<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8">'
         '<meta http-equiv="Content-Security-Policy" '
@@ -269,6 +271,6 @@ def render_html(
         f'<div class="muted">{logs} · {_text(by_id["header"].text, clean)}</div>'
         f'<div class="muted">Generated {stamp} by gc-analyze {__version__}</div>'
         f'<div class="status {status}">{STATUS_TEXT[status]}</div>{warning}{diagnosis}</header>'
-        f"{_timeline(result)}{''.join(_section(section, clean) for section in rest)}"
+        f"{first}{_timeline(result)}{''.join(_section(section, clean) for section in rest)}"
         "</body></html>\n"
     )

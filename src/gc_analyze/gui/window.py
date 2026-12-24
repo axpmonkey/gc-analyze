@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import cast, override
 
@@ -82,6 +84,32 @@ class LoadedAnalysis:
     data: TimelineData
 
 
+@dataclass(frozen=True, slots=True)
+class TimeRange:
+    """Part of a log, in whole seconds since the Unix epoch."""
+
+    start: int
+    end: int
+    zone: timezone
+
+    @classmethod
+    def around(cls, low: float, high: float, utc_offset_seconds: float) -> TimeRange:
+        """The whole seconds that contain ``low`` to ``high``."""
+        zone = timezone(timedelta(seconds=utc_offset_seconds)) if utc_offset_seconds else UTC
+        return cls(math.floor(low), math.ceil(high), zone)
+
+    def times(self) -> tuple[datetime, datetime]:
+        """Start and end in the log's time zone."""
+        return (
+            datetime.fromtimestamp(self.start, self.zone),
+            datetime.fromtimestamp(self.end, self.zone),
+        )
+
+    def describe(self) -> str:
+        """'2026-01-07 09:20:00 to 2026-01-07 10:15:00'."""
+        return " to ".join(f"{moment:%Y-%m-%d %H:%M:%S}" for moment in self.times())
+
+
 class AnalysisSignals(QObject):
     """Results of ``AnalysisTask``: (request number, analysis or error text)."""
 
@@ -92,16 +120,24 @@ class AnalysisSignals(QObject):
 class AnalysisTask(QRunnable):
     """Read and analyze logs off the window's thread."""
 
-    def __init__(self, request: int, paths: list[Path], segment: str) -> None:
+    def __init__(
+        self, request: int, paths: list[Path], segment: str, time_range: TimeRange | None = None
+    ) -> None:
         super().__init__()
         self.setAutoDelete(False)  # the window holds it until its result has been delivered
         self.signals = AnalysisSignals()
         self._request, self._paths, self._segment = request, paths, segment
+        self._time_range = time_range
 
     @override
     def run(self) -> None:
         try:
-            result = run_analysis(self._paths, segment=self._segment)
+            start = end = None
+            if self._time_range is not None:
+                start, end = (moment.isoformat() for moment in self._time_range.times())
+            result = run_analysis(self._paths, segment=self._segment, start=start, end=end)
+            if not result.events:
+                raise ValueError("No GC pauses in this range")
             loaded = LoadedAnalysis(build_report(result), build_timeline_data(result))
         except (ValueError, OSError) as exc:
             self.signals.failed.emit(self._request, str(exc))
@@ -152,10 +188,15 @@ class MainWindow(QMainWindow):
         self.events_page = EventsPage()
         self.tabs = QTabWidget()
         self.export_action = QAction("Export report…", self)
+        self.analyze_range_action = QAction("Analyze this range", self)
+        self.whole_log_action = QAction("Back to whole log", self)
         self.report: AnalysisReport | None = None
         self._pages = QStackedWidget()
         self._paths: list[Path] = []
         self._request = 0
+        self._time_range: TimeRange | None = None  # part of the log being shown, None for all
+        self._requested_range: TimeRange | None = None
+        self._whole_log: LoadedAnalysis | None = None  # to go back to without reading it again
         self._tasks: dict[int, AnalysisTask] = {}
         self._changing_choices = False
 
@@ -199,6 +240,12 @@ class MainWindow(QMainWindow):
         reset_action.setShortcut(QKeySequence("Ctrl+0"))
         reset_action.triggered.connect(self.timeline.reset_zoom)
         toolbar.addAction(reset_action)
+        self.analyze_range_action.triggered.connect(self.analyze_visible_range)
+        toolbar.addAction(self.analyze_range_action)
+        self.whole_log_action.triggered.connect(self.show_whole_log)
+        toolbar.addAction(self.whole_log_action)
+        self.timeline.range_changed.connect(self._update_range_actions)
+        self._update_range_actions()
 
     def _build_body(self) -> None:
         self.message.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -377,15 +424,21 @@ class MainWindow(QMainWindow):
         if names:
             self.open_logs([Path(name) for name in names])
 
-    def open_logs(self, paths: list[Path], segment: str = "latest") -> None:
-        """Analyze ``paths`` in the background and show them when done."""
+    def open_logs(
+        self, paths: list[Path], segment: str = "latest", time_range: TimeRange | None = None
+    ) -> None:
+        """Analyze ``paths``, or one time range of them, in the background and show the result."""
         self._request += 1
         self._paths = paths
-        task = AnalysisTask(self._request, paths, segment)
+        self._requested_range = time_range
+        if time_range is None:
+            self._whole_log = None
+        task = AnalysisTask(self._request, paths, segment, time_range)
         task.signals.finished.connect(self._show_analysis)
         task.signals.failed.connect(self._show_failure)
         self._tasks[self._request] = task
-        self.message.setText(f"Reading {', '.join(path.name for path in paths)}…")
+        part = f"{time_range.describe()} of " if time_range is not None else ""
+        self.message.setText(f"Reading {part}{', '.join(path.name for path in paths)}…")
         self._pages.setCurrentIndex(0)
         QThreadPool.globalInstance().start(task)
 
@@ -394,10 +447,53 @@ class MainWindow(QMainWindow):
         self._tasks.pop(request, None)
         if request != self._request:
             return  # another log was opened in the meantime
+        self._time_range = self._requested_range
+        if self._time_range is None:
+            self._whole_log = loaded
+        self._present(loaded)
+
+    @Slot()
+    def _update_range_actions(self) -> None:
+        """Offer the range analysis only when it would do something, and say why it cannot."""
+        data = self.timeline.data
+        self.whole_log_action.setEnabled(self._time_range is not None)
+        if data is not None and not data.wall_clock:
+            self.analyze_range_action.setEnabled(False)
+            self.analyze_range_action.setToolTip("This log has no dates to select a range by")
+            return
+        self.analyze_range_action.setEnabled(self.timeline.zoomed_range() is not None)
+        self.analyze_range_action.setToolTip(
+            "Findings and figures for only the time on screen. Zoom in on the timeline first"
+        )
+
+    @Slot()
+    def analyze_visible_range(self) -> None:
+        """Analyze only the part of the log the timeline shows."""
+        data, visible = self.timeline.data, self.timeline.zoomed_range()
+        if data is None or visible is None or not data.wall_clock:
+            return
+        time_range = TimeRange.around(*visible, data.utc_offset_seconds)
+        self.open_logs(self._paths, str(self.run_choice.currentData()), time_range)
+
+    @Slot()
+    def show_whole_log(self) -> None:
+        """Go back from a time range to the whole log, still zoomed to that range."""
+        if self._whole_log is None or self._time_range is None:
+            return
+        left = self._time_range
+        self._time_range = None
+        self._present(self._whole_log)
+        self.timeline.set_visible_range(left.start, left.end)
+
+    def _present(self, loaded: LoadedAnalysis) -> None:
+        """Fill the window with one analysis."""
         self._label_choices(loaded.data)
         self._list_runs(loaded.report.result, loaded.data)
         self.readout.setText("Move over the timeline to read a pause. Scroll to zoom, drag to pan.")
-        self.headline.setText(describe_analysis(loaded.report.result, loaded.data))
+        headline = describe_analysis(loaded.report.result, loaded.data)
+        if self._time_range is not None:
+            headline = f"Only {self._time_range.describe()}  ·  {headline}"
+        self.headline.setText(headline)
         self.setWindowTitle(f"{', '.join(path.name for path in self._paths)} - gc-analyze")
         self._pages.setCurrentIndex(1)
         self.timeline.set_data(loaded.data)
@@ -408,6 +504,7 @@ class MainWindow(QMainWindow):
         self.status.setText(STATUS_TEXT[status])
         self.status.setProperty("status", status)
         self.status.style().polish(self.status)  # style sheet rules depend on the property
+        self._update_range_actions()
         self.analysis_shown.emit()
 
     @Slot(int, str)
@@ -415,7 +512,14 @@ class MainWindow(QMainWindow):
         self._tasks.pop(request, None)
         if request != self._request:
             return
+        if self._requested_range is not None:  # what was on screen before still stands
+            self._requested_range = self._time_range
+            self._pages.setCurrentIndex(1)
+            self.readout.setText(f"Could not analyze this range: {text}")
+            self.analysis_failed.emit(text)
+            return
         self.report = None
+        self._time_range = None
         self.export_action.setEnabled(False)
         self.message.setText(f"Could not analyze this log.\n\n{text}\n\n{WELCOME_TEXT}")
         self.setWindowTitle("gc-analyze")
