@@ -1,0 +1,376 @@
+"""The main window: open a log, choose what to draw, read the timeline."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import cast, override
+
+from PySide6.QtCore import QObject, QRunnable, QSettings, Qt, QThreadPool, Signal, Slot
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QDragEnterEvent,
+    QDropEvent,
+    QGuiApplication,
+    QIcon,
+    QKeySequence,
+    QPixmap,
+)
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QScrollArea,
+    QStackedWidget,
+    QToolBar,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..analysis import format_duration
+from ..pipeline import AnalysisResult, run_analysis
+from .choices import (
+    ALL_KEYS,
+    CHOICE_GROUPS,
+    CYCLES_KEY,
+    DARK,
+    FULL_GC_KEY,
+    LIGHT,
+    OVERVIEW,
+    PRESETS,
+    Theme,
+)
+from .series import TimelineData, build_timeline_data
+from .timeline import Timeline
+
+SHOWN_SETTING = "timeline/shown"
+LOG_SCALE_SETTING = "timeline/log_pauses"
+CUSTOM_PRESET = "Custom"
+WELCOME_TEXT = "Open a GC log, or drop one here."
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedAnalysis:
+    """What the worker hands back to the window."""
+
+    result: AnalysisResult
+    data: TimelineData
+
+
+class AnalysisSignals(QObject):
+    """Results of ``AnalysisTask``: (request number, analysis or error text)."""
+
+    finished = Signal(int, object)
+    failed = Signal(int, str)
+
+
+class AnalysisTask(QRunnable):
+    """Read and analyze logs off the window's thread."""
+
+    def __init__(self, request: int, paths: list[Path], segment: str) -> None:
+        super().__init__()
+        self.setAutoDelete(False)  # the window holds it until its result has been delivered
+        self.signals = AnalysisSignals()
+        self._request, self._paths, self._segment = request, paths, segment
+
+    @override
+    def run(self) -> None:
+        try:
+            result = run_analysis(self._paths, segment=self._segment)
+            loaded = LoadedAnalysis(result, build_timeline_data(result))
+        except (ValueError, OSError) as exc:
+            self.signals.failed.emit(self._request, str(exc))
+        except Exception as exc:  # a worker must report every failure or the window waits on
+            self.signals.failed.emit(self._request, f"Unexpected {type(exc).__name__}: {exc}")
+        else:
+            self.signals.finished.emit(self._request, loaded)
+
+
+def current_theme() -> Theme:
+    """Colors matching the system's light or dark appearance."""
+    dark = QGuiApplication.styleHints().colorScheme() == Qt.ColorScheme.Dark
+    return DARK if dark else LIGHT
+
+
+def swatch(color: str) -> QIcon:
+    """A small filled square, so each checkbox doubles as the legend."""
+    pixmap = QPixmap(12, 12)
+    pixmap.fill(QColor(color))
+    return QIcon(pixmap)
+
+
+class MainWindow(QMainWindow):
+    """Timeline with its controls."""
+
+    analysis_shown = Signal()
+    analysis_failed = Signal(str)
+
+    def __init__(self, settings: QSettings | None = None) -> None:
+        super().__init__()
+        self.settings = settings or QSettings("gc-analyze", "gc-analyze")
+        self.timeline = Timeline(current_theme())
+        self.checkboxes: dict[str, QCheckBox] = {}
+        self.run_choice = QComboBox()
+        self.preset_choice = QComboBox()
+        self.log_scale = QCheckBox("Log scale")
+        self.headline = QLabel()
+        self.readout = QLabel()
+        self.message = QLabel(WELCOME_TEXT)
+        self._pages = QStackedWidget()
+        self._paths: list[Path] = []
+        self._request = 0
+        self._tasks: dict[int, AnalysisTask] = {}
+        self._changing_choices = False
+
+        self.setWindowTitle("gc-analyze")
+        self.resize(1280, 820)
+        self.setAcceptDrops(True)
+        self._build_toolbar()
+        self._build_body()
+        self.log_scale.setChecked(self.settings.value(LOG_SCALE_SETTING, "false") == "true")
+        self._set_choices(self._saved_choices())
+        QGuiApplication.styleHints().colorSchemeChanged.connect(self._color_scheme_changed)
+
+    # ---------------------------------------------------------------- layout
+
+    def _build_toolbar(self) -> None:
+        toolbar = QToolBar("Main")
+        toolbar.setMovable(False)
+        self.addToolBar(toolbar)
+        open_action = QAction("Open…", self)
+        open_action.setShortcut(QKeySequence(QKeySequence.StandardKey.Open))
+        open_action.triggered.connect(self.choose_files)
+        toolbar.addAction(open_action)
+        toolbar.addSeparator()
+        toolbar.addWidget(QLabel(" JVM run "))
+        toolbar.addWidget(self.run_choice)
+        self.run_choice.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.run_choice.setEnabled(False)
+        self.run_choice.activated.connect(self._run_chosen)
+        toolbar.addWidget(QLabel("  Show "))
+        self.preset_choice.addItems([*PRESETS, CUSTOM_PRESET])
+        self.preset_choice.activated.connect(self._preset_chosen)
+        toolbar.addWidget(self.preset_choice)
+        toolbar.addSeparator()
+        reset_action = QAction("Reset zoom", self)
+        reset_action.setShortcut(QKeySequence("Ctrl+0"))
+        reset_action.triggered.connect(self.timeline.reset_zoom)
+        toolbar.addAction(reset_action)
+
+    def _build_body(self) -> None:
+        self.message.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.message.setWordWrap(True)
+        self.message.setTextFormat(Qt.TextFormat.PlainText)
+        self.headline.setTextFormat(Qt.TextFormat.PlainText)
+        self.readout.setTextFormat(Qt.TextFormat.PlainText)
+        self.readout.setMinimumHeight(self.readout.fontMetrics().height() + 8)
+        self.timeline.pause_described.connect(self.readout.setText)
+
+        plot_side = QWidget()
+        plot_layout = QVBoxLayout(plot_side)
+        plot_layout.addWidget(self.headline)
+        plot_layout.addWidget(self.timeline, 1)
+        plot_layout.addWidget(self.readout)
+
+        analysis_page = QWidget()
+        page_layout = QHBoxLayout(analysis_page)
+        page_layout.setContentsMargins(0, 0, 0, 0)
+        page_layout.addWidget(self._build_choices())
+        page_layout.addWidget(plot_side, 1)
+        self._pages.addWidget(self.message)
+        self._pages.addWidget(analysis_page)
+        self.setCentralWidget(self._pages)
+
+    def _build_choices(self) -> QWidget:
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        for title, keys in CHOICE_GROUPS:
+            group = QGroupBox(title)
+            group_layout = QVBoxLayout(group)
+            group_layout.setSpacing(1)
+            group_layout.setContentsMargins(8, 4, 8, 4)
+            for key in keys:
+                checkbox = QCheckBox(key)
+                checkbox.toggled.connect(self._choice_toggled)
+                self.checkboxes[key] = checkbox
+                group_layout.addWidget(checkbox)
+            if title == "Pauses":
+                self.log_scale.toggled.connect(self._log_scale_toggled)
+                group_layout.addWidget(self.log_scale)
+            layout.addWidget(group)
+        layout.addStretch(1)
+        self.checkboxes[FULL_GC_KEY].setText("Full GC lines")
+        self.checkboxes[CYCLES_KEY].setText("Concurrent cycles")
+        area = QScrollArea()
+        area.setWidget(content)
+        area.setWidgetResizable(True)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        area.setFixedWidth(270)
+        return area
+
+    # ---------------------------------------------------------------- choices
+
+    def _saved_choices(self) -> frozenset[str]:
+        text = self.settings.value(SHOWN_SETTING)
+        if not isinstance(text, str):
+            return PRESETS[OVERVIEW]
+        try:
+            saved: object = json.loads(text)
+        except ValueError:
+            return PRESETS[OVERVIEW]
+        if not isinstance(saved, list):
+            return PRESETS[OVERVIEW]
+        return frozenset(str(key) for key in cast("list[object]", saved)) & ALL_KEYS
+
+    def chosen_keys(self) -> frozenset[str]:
+        """Every ticked box, including those this log has no data for."""
+        return frozenset(key for key, box in self.checkboxes.items() if box.isChecked())
+
+    def _set_choices(self, keys: frozenset[str]) -> None:
+        self._changing_choices = True
+        try:
+            for key, checkbox in self.checkboxes.items():
+                checkbox.setChecked(key in keys)
+        finally:
+            self._changing_choices = False
+        self._choices_changed()
+
+    @Slot()
+    def _choice_toggled(self) -> None:
+        if not self._changing_choices:
+            self._choices_changed()
+
+    def _choices_changed(self) -> None:
+        keys = self.chosen_keys()
+        name = next((name for name, preset in PRESETS.items() if preset == keys), CUSTOM_PRESET)
+        self.preset_choice.setCurrentText(name)
+        self.settings.setValue(SHOWN_SETTING, json.dumps(sorted(keys)))
+        self.timeline.set_shown(keys)
+
+    @Slot()
+    def _preset_chosen(self) -> None:
+        preset = PRESETS.get(self.preset_choice.currentText())
+        if preset is not None:
+            self._set_choices(preset)
+
+    @Slot(bool)
+    def _log_scale_toggled(self, enabled: bool) -> None:
+        self.settings.setValue(LOG_SCALE_SETTING, "true" if enabled else "false")
+        self.timeline.set_log_pauses(enabled)
+
+    def _label_choices(self, data: TimelineData) -> None:
+        """Name, color and enable each checkbox for the log on screen."""
+        for key, checkbox in self.checkboxes.items():
+            series = data.series.get(key)
+            if series is not None:
+                checkbox.setText(series.label)
+                reason = series.unavailable_reason
+            elif key == CYCLES_KEY:
+                reason = data.cycles_unavailable_reason
+            else:
+                reason = data.series["pause_Full"].unavailable_reason
+            checkbox.setIcon(swatch(self.timeline.theme.series[key]))
+            checkbox.setEnabled(reason is None)
+            checkbox.setToolTip(reason or "")
+
+    # ---------------------------------------------------------------- opening logs
+
+    @Slot()
+    def choose_files(self) -> None:
+        """Ask for one or more log files (rotated files belong together)."""
+        names, _ = QFileDialog.getOpenFileNames(self, "Open GC logs", "", "All files (*)")
+        if names:
+            self.open_logs([Path(name) for name in names])
+
+    def open_logs(self, paths: list[Path], segment: str = "latest") -> None:
+        """Analyze ``paths`` in the background and show them when done."""
+        self._request += 1
+        self._paths = paths
+        task = AnalysisTask(self._request, paths, segment)
+        task.signals.finished.connect(self._show_analysis)
+        task.signals.failed.connect(self._show_failure)
+        self._tasks[self._request] = task
+        self.message.setText(f"Reading {', '.join(path.name for path in paths)}…")
+        self._pages.setCurrentIndex(0)
+        QThreadPool.globalInstance().start(task)
+
+    @Slot(int, object)
+    def _show_analysis(self, request: int, loaded: LoadedAnalysis) -> None:
+        self._tasks.pop(request, None)
+        if request != self._request:
+            return  # another log was opened in the meantime
+        self._label_choices(loaded.data)
+        self._list_runs(loaded.result, loaded.data)
+        self.readout.setText("Move over the timeline to read a pause. Scroll to zoom, drag to pan.")
+        self.headline.setText(describe_analysis(loaded.result, loaded.data))
+        self.setWindowTitle(f"{', '.join(path.name for path in self._paths)} - gc-analyze")
+        self._pages.setCurrentIndex(1)
+        self.timeline.set_data(loaded.data)
+        self.analysis_shown.emit()
+
+    @Slot(int, str)
+    def _show_failure(self, request: int, text: str) -> None:
+        self._tasks.pop(request, None)
+        if request != self._request:
+            return
+        self.message.setText(f"Could not analyze this log.\n\n{text}\n\n{WELCOME_TEXT}")
+        self.setWindowTitle("gc-analyze")
+        self.analysis_failed.emit(text)
+
+    def _list_runs(self, result: AnalysisResult, data: TimelineData) -> None:
+        shown = {event.segment for event in data.events}
+        self.run_choice.clear()
+        for run in result.segments:
+            self.run_choice.addItem(f"{run.index} ({run.events:,} pauses)", str(run.index))
+        # Runs that only have uptime all start at zero, so they cannot share one time axis
+        if len(result.segments) > 1 and all(run.wall_clock for run in result.segments):
+            self.run_choice.addItem("All runs", "all")
+        current = "all" if len(shown) > 1 else str(next(iter(shown)))
+        self.run_choice.setCurrentIndex(self.run_choice.findData(current))
+        self.run_choice.setEnabled(self.run_choice.count() > 1)
+
+    @Slot()
+    def _run_chosen(self) -> None:
+        self.open_logs(self._paths, segment=str(self.run_choice.currentData()))
+
+    # ---------------------------------------------------------------- window events
+
+    @Slot()
+    def _color_scheme_changed(self) -> None:
+        self.timeline.set_theme(current_theme())
+        if self.timeline.data is not None:
+            self._label_choices(self.timeline.data)
+
+    @override
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if any(url.isLocalFile() for url in event.mimeData().urls()):
+            event.acceptProposedAction()
+
+    @override
+    def dropEvent(self, event: QDropEvent) -> None:
+        paths = [Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()]
+        if paths:
+            event.acceptProposedAction()
+            self.open_logs(paths)
+
+
+def describe_analysis(result: AnalysisResult, data: TimelineData) -> str:
+    """Collector, pauses, span and overhead, plus how much of the log was not understood."""
+    summary = result.summary
+    parts = [
+        result.gc_type,
+        f"{summary.total_event_count:,} pauses in {format_duration(data.end - data.start)}",
+        f"longest {format_duration(summary.overall_pauses.maximum)}",
+    ]
+    if summary.overhead_measured:
+        parts.append(f"paused {summary.gc_overhead_pct:.2f}% of the time")
+    missed = result.coverage.candidate_lines - result.coverage.parsed_candidate_lines
+    if missed:
+        parts.append(f"{missed:,} GC line{'s' if missed > 1 else ''} not understood")
+    return "  ·  ".join(parts)

@@ -58,6 +58,20 @@ uv sync
 uv run gc-analyze analyze /path/to/gc.log
 ```
 
+## Desktop timeline
+
+The optional desktop window draws a log on a zoomable timeline: heap and max heap, each heap
+space, every pause by kind, the share of time paused, Full GCs and concurrent cycles. Each can
+be switched on or off, and logs never leave your machine.
+
+```bash
+uv tool install "gc-analyze[gui] @ git+https://github.com/axpmonkey/gc-analyze"
+gc-analyze-gui gc.log
+```
+
+Without a file name it opens empty; drop a log on it. Anything a log does not record is greyed
+out, with the reason in its tooltip.
+
 ## Quick start
 
 ```sh

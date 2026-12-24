@@ -27,7 +27,7 @@ from .models import (
     SegmentInfo,
     SideRecord,
 )
-from .parsers import detect_gc_type_and_create_parser, log_line_times
+from .parsers import CMS_CONCURRENT_LABEL, detect_gc_type_and_create_parser, log_line_times
 from .reader import LineWindow, open_log, read_lines_at
 from .scan import FileScan
 from .segments import (
@@ -67,6 +67,8 @@ class AnalysisResult:
     comparison: GCSummary | None = None
     comparison_label: str = ""
     file_coverages: list[FileCoverage] = field(default_factory=list[FileCoverage])
+    # Concurrent work, safepoints and pause-goal misses in the analyzed window
+    side_records: list[SideRecord] = field(default_factory=list[SideRecord])
 
 
 def load_file(path: Path, jvm_start: datetime | None, label: str | None) -> LoadedFile:
@@ -85,6 +87,12 @@ def load_file(path: Path, jvm_start: datetime | None, label: str | None) -> Load
         records = parser.parse(window)
         window.read_to_end()
     facts.finish()
+    if parser.gc_type_name == "G1 GC":
+        # JDK 17+ G1 logs "Concurrent Mark 1.7ms", worded like CMS, inside the cycle that its
+        # "Concurrent Mark Cycle" line already covers: counting both would double the work
+        facts.side_records = [
+            record for record in facts.side_records if record.label != CMS_CONCURRENT_LABEL
+        ]
     coverage = coverage_from_scan(
         facts.candidate_lines,
         facts.tail,
@@ -359,6 +367,17 @@ def run_analysis(
         if all(event.wall_clock for event in events_by_run[info.index]):
             observed[info.index] = observed_wall_bounds(ranges, events_by_run[info.index])
 
+    def side_records_of(
+        runs: set[int], window_start: datetime | None, window_end: datetime | None
+    ) -> list[SideRecord]:
+        return [
+            record
+            for run in sorted(runs)
+            for record in select_side_records(
+                ranges_by_run.get(run, []), events_by_run[run], run, window_start, window_end
+            )
+        ]
+
     def summarize(
         window_events: list[GCEvent],
         candidate_runs: set[int],
@@ -388,13 +407,7 @@ def run_analysis(
             window_start=window_start,
             window_end=window_end,
             observed_bounds={run: observed[run] for run in runs if run in observed},
-            side_records=[
-                record
-                for run in sorted(runs)
-                for record in select_side_records(
-                    ranges_by_run.get(run, []), events_by_run[run], run, window_start, window_end
-                )
-            ],
+            side_records=side_records_of(runs, window_start, window_end),
             environment=environments[single_run] if single_run is not None else None,
         )
         last_run = all_events[-1].segment
@@ -475,4 +488,5 @@ def run_analysis(
         comparison=comparison,
         comparison_label=comparison_label,
         file_coverages=file_coverages,
+        side_records=side_records_of(selected_runs, start_dt, end_dt),
     )

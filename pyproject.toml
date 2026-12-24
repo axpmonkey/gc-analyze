@@ -16,6 +16,9 @@ dependencies = [
 [project.scripts]
 gc-analyze = "gc_analyze.cli:app"
 
+[project.gui-scripts]
+gc-analyze-gui = "gc_analyze.gui.app:main"
+
 [tool.ruff]
 target-version = "py314"
 line-length = 100
@@ -44,7 +47,13 @@ reportMissingTypeArgument = "error"
 reportUnnecessaryTypeIgnoreComment = "error"
 
 [project.optional-dependencies]
+gui = [
+    "numpy>=2.4.0",
+    "pyqtgraph>=0.14.0",
+    "pyside6-essentials>=6.12.1",
+]
 dev = [
+    "gc-analyze[gui]",
     "ruff>=0.17.5",
     "basedpyright>=1.40.2",
     "pytest>=9.2.0",

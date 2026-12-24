@@ -42,6 +42,10 @@ class PauseRecord:
     heap_total: int | None = None
     young_before: int | None = None
     young_after: int | None = None
+    eden_before: int | None = None
+    eden_after: int | None = None
+    survivor_before: int | None = None
+    survivor_after: int | None = None
     old_before: int | None = None
     old_after: int | None = None
     old_total: int | None = None
@@ -110,6 +114,11 @@ class GCEvent:
 
     young_before_kb: KilobytesValue | None = None
     young_after_kb: KilobytesValue | None = None
+    # The two parts of the young generation, when the log gives them separately (G1)
+    eden_before_kb: KilobytesValue | None = None
+    eden_after_kb: KilobytesValue | None = None
+    survivor_before_kb: KilobytesValue | None = None
+    survivor_after_kb: KilobytesValue | None = None
 
     old_before_kb: KilobytesValue | None = None
     old_after_kb: KilobytesValue | None = None

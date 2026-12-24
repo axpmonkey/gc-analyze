@@ -1,0 +1,122 @@
+"""What can be switched on in the timeline, the presets, and the colors."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from ..models import GC_KINDS
+
+CYCLES_KEY = "marker_cycles"
+FULL_GC_KEY = "marker_full_gc"
+PAUSE_KEYS: tuple[str, ...] = tuple(f"pause_{kind}" for kind in GC_KINDS)
+SPACE_KEYS: tuple[str, ...] = ("young", "eden", "survivor", "old", "humongous", "metaspace")
+HEAP_KEYS: tuple[str, ...] = (
+    *("heap_used", "heap_after", "heap_committed", "heap_max"),
+    *("floor", "floor_trend"),
+)
+MARKER_KEYS: tuple[str, ...] = (FULL_GC_KEY, CYCLES_KEY)
+SHARE_KEYS: tuple[str, ...] = ("paused_share",)
+
+# Group title and its checkboxes, in the order shown
+CHOICE_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Heap", HEAP_KEYS),
+    ("Spaces", SPACE_KEYS),
+    ("Pauses", PAUSE_KEYS),
+    ("Time paused", SHARE_KEYS),
+    ("GC cycles", MARKER_KEYS),
+)
+ALL_KEYS: frozenset[str] = frozenset(key for _, keys in CHOICE_GROUPS for key in keys)
+
+OVERVIEW = "Overview"
+PRESETS: dict[str, frozenset[str]] = {
+    OVERVIEW: frozenset({"heap_used", "heap_max", FULL_GC_KEY, *PAUSE_KEYS}),
+    "Memory leak": frozenset(
+        {"heap_after", "heap_max", "floor", "floor_trend", "old", "metaspace", FULL_GC_KEY}
+    ),
+    "Long pauses": frozenset({*PAUSE_KEYS, "paused_share", FULL_GC_KEY, CYCLES_KEY}),
+    "Everything": ALL_KEYS,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class Theme:
+    """Colors for one appearance. Each series keeps its color whatever else is shown."""
+
+    surface: str
+    text: str
+    muted_text: str
+    grid: str
+    crosshair: str
+    full_gc: str
+    cycle: str
+    series: dict[str, str]
+
+
+def _theme(
+    hues: tuple[str, str, str, str, str, str],
+    *,
+    violet: str,
+    red: str,
+    surface: str,
+    text: str,
+    muted_text: str,
+    grid: str,
+) -> Theme:
+    blue, orange, aqua, yellow, magenta, _green = hues
+    return Theme(
+        surface=surface,
+        text=text,
+        muted_text=muted_text,
+        grid=grid,
+        crosshair=muted_text,
+        full_gc=red,
+        cycle=violet,
+        series={
+            "heap_used": blue,
+            "heap_after": aqua,
+            "heap_committed": yellow,
+            "heap_max": text,
+            "floor": orange,
+            "floor_trend": magenta,
+            **dict(zip(SPACE_KEYS, hues, strict=True)),
+            "pause_Young": blue,
+            "pause_Mixed": orange,
+            "pause_Full": red,
+            "pause_Initial Mark": magenta,
+            "pause_Remark": aqua,
+            "pause_Cleanup": yellow,
+            "paused_share": blue,
+            FULL_GC_KEY: red,
+            CYCLES_KEY: violet,
+        },
+    )
+
+
+LIGHT = _theme(
+    ("#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17"),
+    violet="#6a4ce2",
+    red="#ec4647",
+    surface="#ffffff",
+    text="#191919",
+    muted_text="#666666",
+    grid="#191919",
+)
+DARK = _theme(
+    ("#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23"),
+    violet="#9887ef",
+    red="#eb6263",
+    surface="#191919",
+    text="#efefef",
+    muted_text="#9c9c9c",
+    grid="#efefef",
+)
+
+# Pause kinds also differ by shape, so they can be told apart without color
+PAUSE_SYMBOLS: dict[str, str] = {
+    "pause_Young": "o",
+    "pause_Mixed": "t1",
+    "pause_Full": "d",
+    "pause_Initial Mark": "p",
+    "pause_Remark": "s",
+    "pause_Cleanup": "+",
+}

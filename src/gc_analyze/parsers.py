@@ -688,8 +688,12 @@ class G1LegacyGCParser:
 
     def _apply_detail(self, event: PauseRecord, match: re.Match[str]) -> None:
         heap_before, heap_after, _ = self._apply_heap(event, match)
-        young_before = parse_size_to_kb(match.group("eb")) + parse_size_to_kb(match.group("sb"))
-        young_after = parse_size_to_kb(match.group("ea")) + parse_size_to_kb(match.group("sa"))
+        event.eden_before = parse_size_to_kb(match.group("eb"))
+        event.eden_after = parse_size_to_kb(match.group("ea"))
+        event.survivor_before = parse_size_to_kb(match.group("sb"))
+        event.survivor_after = parse_size_to_kb(match.group("sa"))
+        young_before = event.eden_before + event.survivor_before
+        young_after = event.eden_after + event.survivor_after
         event.young_before, event.young_after = young_before, young_after
         event.old_before = self._old_from_rounded(event, heap_before - young_before)
         event.old_after = self._old_from_rounded(event, heap_after - young_after)
@@ -855,6 +859,9 @@ UNIFIED_REGION_COUNTS_RE: re.Pattern[str] = re.compile(
 UNIFIED_GENERATION_RE: re.Pattern[str] = re.compile(
     r"^GC\((?P<gc_id>\d+)\)\s+(?P<gen>PSYoungGen|ParOldGen|PSOldGen|DefNew|Tenured|ParNew|CMS):"
     r"\s+(?P<before>\d+)K(?:\(\d+K\))?->(?P<after>\d+)K\((?P<total>\d+)K\)"
+    # JDK 17+ young generations go on: "Eden: 65536K(65536K)->0K(65536K) From: 0K(2560K)->..."
+    r"(?:\s+Eden:\s+(?P<eb>\d+)K\(\d+K\)->(?P<ea>\d+)K\(\d+K\)"
+    r"\s+From:\s+(?P<sb>\d+)K\(\d+K\)->(?P<sa>\d+)K\(\d+K\))?"
 )
 UNIFIED_METASPACE_RE: re.Pattern[str] = re.compile(
     r"^GC\((?P<gc_id>\d+)\)\s+Metaspace:\s+(?P<mb>\d+)K(?:\(\d+K\))?->(?P<ma>\d+)K\((?P<mt>\d+)K\)"
@@ -1011,10 +1018,14 @@ def unified_detail(
     if m := UNIFIED_GENERATION_RE.match(message):
         young = m.group("gen") in YOUNG_GENERATIONS
         sizes = int(m.group("before")), int(m.group("after")), int(m.group("total"))
+        parts = [int(m.group(name)) for name in ("eb", "ea", "sb", "sa")] if m.group("eb") else None
 
         def apply_generation(event: PauseRecord) -> None:
             if young:
                 event.young_before, event.young_after = sizes[0], sizes[1]
+                if parts:
+                    event.eden_before, event.eden_after = parts[0], parts[1]
+                    event.survivor_before, event.survivor_after = parts[2], parts[3]
             else:
                 event.old_before, event.old_after, event.old_total = sizes
 
@@ -1050,7 +1061,9 @@ def apply_region_counts(event: PauseRecord) -> None:
     counts = event.region_counts
     for when in ("before", "after"):
         eden, survivor = counts.get(f"eden_{when}"), counts.get(f"survivor_{when}")
-        young = (eden + survivor) * region_kb if eden is not None and survivor is not None else None
+        eden_kb = eden * region_kb if eden is not None else None
+        survivor_kb = survivor * region_kb if survivor is not None else None
+        young = eden_kb + survivor_kb if eden_kb is not None and survivor_kb is not None else None
         old = counts.get(f"old_{when}")
         humongous = counts.get(f"humongous_{when}")
         humongous_kb = humongous * region_kb if humongous is not None else None
@@ -1058,10 +1071,12 @@ def apply_region_counts(event: PauseRecord) -> None:
         if old is not None:
             old_kb = (old + (humongous or 0) + counts.get(f"archive_{when}", 0)) * region_kb
         if when == "before":
+            event.eden_before, event.survivor_before = eden_kb, survivor_kb
             event.young_before = young if young is not None else event.young_before
             event.humongous_before = humongous_kb
             event.old_before = old_kb if old_kb is not None else event.old_before
         else:
+            event.eden_after, event.survivor_after = eden_kb, survivor_kb
             event.young_after = young if young is not None else event.young_after
             event.humongous_after = humongous_kb
             event.old_after = old_kb if old_kb is not None else event.old_after
@@ -1079,6 +1094,7 @@ def apply_region_counts(event: PauseRecord) -> None:
 # NON-PAUSE RECORDS: concurrent work and safepoints
 # ============================================================
 
+CMS_CONCURRENT_LABEL = "CMS concurrent mark and sweep phases"
 # JDK 11: "GC(1) Concurrent Cycle 250.000ms"; JDK 17+: "GC(4) Concurrent Mark Cycle 80.1ms"
 UNIFIED_CONCURRENT_CYCLE_RE: re.Pattern[str] = re.compile(
     rf"\bGC\(\d+\) Concurrent (?:Mark |Undo )?Cycle (?P<ms>{DEC})ms\s*$"
@@ -1168,13 +1184,13 @@ def side_record_for(index: int, line: str) -> SideRecord | None:
             seconds, label = to_float(match.group("ms")) / 1000, "G1 concurrent cycles"
         elif match := UNIFIED_CMS_CONCURRENT_RE.search(line):
             seconds = to_float(match.group("ms")) / 1000
-            label, phase = "CMS concurrent mark and sweep phases", match.group("phase").lower()
+            label, phase = CMS_CONCURRENT_LABEL, match.group("phase").lower()
         elif match := LEGACY_G1_CONCURRENT_MARK_RE.search(line):
             seconds, label = to_float(match.group("seconds")), "G1 concurrent marking phases"
             phase = "mark"
         elif match := LEGACY_CMS_CONCURRENT_RE.search(line):
             seconds = to_float(match.group("seconds"))
-            label, phase = "CMS concurrent mark and sweep phases", match.group("phase")
+            label, phase = CMS_CONCURRENT_LABEL, match.group("phase")
         else:
             return None
         return _side_record("concurrent", index, line, seconds, label=label, phase=phase)
