@@ -134,9 +134,9 @@ Choose **Export report** (Ctrl+S). The report covers the JVM run on screen.
 
 The ending of the file name decides the format, so check that it matches the format you chose.
 
-Read a report before you share it. The web page never shows the log's folder, but dates, JVM
-settings and quoted log lines stay in, even without file names. The Markdown and JSON reports are
-not cleaned in this way.
+Read a report before you share it. The web page and Markdown show the log's file name but never its
+folder; the JSON report has the full path. Dates, JVM settings and quoted log lines stay in every
+format, even in the web page without file names.
 
 ### What only the terminal can do
 
@@ -208,7 +208,7 @@ Three habits prevent wrong conclusions:
    Without Git, install a release from its zip file instead:
 
    ```sh
-   uv tool install https://github.com/axpmonkey/gc-analyze/archive/refs/tags/v7.1.0.zip
+   uv tool install https://github.com/axpmonkey/gc-analyze/archive/refs/tags/v7.1.1.zip
    ```
 
    uv selects a supported Python (3.14 or 3.15) and downloads it if none is installed.

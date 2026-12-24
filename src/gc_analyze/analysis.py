@@ -418,6 +418,7 @@ def compute_floor_trend(
     heap: HeapStats,
     thresholds: DiagnosticThresholds,
     side_records: list[SideRecord] | None = None,
+    initial_heap_kb: int | None = None,
 ) -> FloorTrend:
     """Evaluate comparable post-collection occupancy samples from the latest run."""
     latest_segment = max((event.segment for event in events), default=1)
@@ -612,14 +613,54 @@ def compute_floor_trend(
     else:
         trend.direction = "stable"
     if trend.direction == "growing" and capacity and measurement == "post-Full-GC heap occupancy":
-        remaining_mb = capacity / 1024 - median(ys[-3:])
-        if remaining_mb > 0:
-            trend.hours_to_capacity_soonest = remaining_mb / max(
-                slope, trend.slope_high_mb_per_hour
+        full_gcs = groups[measurement]
+        forecasts = {"max heap": _hours_until_full(xs, ys, capacity / 1024)}
+        old_after = {event.timestamp: event.old_after_kb for event in full_gcs}
+        old_kb = [value for floor in sample if (value := old_after.get(floor.timestamp))]
+        old_limit = None if is_g1 else _old_generation_limit_kb(full_gcs, capacity, initial_heap_kb)
+        if old_limit and len(old_kb) == len(sample):
+            forecasts["old generation"] = _hours_until_full(
+                xs, [value / 1024 for value in old_kb], old_limit / 1024
             )
-            if trend.slope_low_mb_per_hour > 0:
-                trend.hours_to_capacity_latest = remaining_mb / trend.slope_low_mb_per_hour
+        known = {limit: hours for limit, hours in forecasts.items() if hours is not None}
+        if known:
+            first = min(known, key=lambda limit: known[limit][0])
+            trend.capacity_reached_first = (
+                "old generation" if first == "old generation" else "max heap"
+            )
+            trend.hours_to_capacity_soonest, trend.hours_to_capacity_latest = known[first]
     return trend
+
+
+def _old_generation_limit_kb(
+    full_gcs: list[GCEvent], max_heap_kb: int, initial_heap_kb: int | None
+) -> int | None:
+    """The most the old generation can hold (not G1, whose generations have no fixed size).
+
+    A heap that starts at its maximum size has its final old generation from the start. One
+    that can still expand may enlarge it, up to the maximum heap less the young generation;
+    that ignores one survivor space, so it is never too low.
+    """
+    old_total = full_gcs[-1].old_total_kb
+    if old_total is None:
+        return None
+    if initial_heap_kb is not None and initial_heap_kb >= max_heap_kb:
+        return old_total
+    young_total = max((event.young_total_kb or 0 for event in full_gcs), default=0)
+    return max(old_total, max_heap_kb - young_total) if young_total else None
+
+
+def _hours_until_full(
+    hours: list[float], used_mb: list[float], limit_mb: float
+) -> tuple[float, float | None] | None:
+    """Soonest and latest hours until use reaches the limit; None if it is not growing."""
+    slopes = pairwise_slopes(hours, used_mb)
+    slope = median(slopes)
+    if slope <= 0:
+        return None
+    low, high = sen_slope_interval(slopes, mann_kendall_variance(used_mb))
+    remaining_mb = max(0.0, limit_mb - median(used_mb[-3:]))
+    return remaining_mb / max(slope, high), remaining_mb / low if low > 0 else None
 
 
 # The window is cut into this many slices for the upper bound on the live set
@@ -730,15 +771,21 @@ def describe_floor_step(trend: FloorTrend) -> str:
 
 
 def describe_hours(hours: float) -> str:
-    """'36 h' / '9.5 days'."""
+    """'30 min' / '36 h' / '9.5 days'; minutes to the nearest 5, as a forecast is no closer."""
+    if round(hours * 60) < 120:
+        return f"{max(5, round(hours * 12) * 5)} min"
     return f"{hours:.0f} h" if hours < 72 else f"{hours / 24:.1f} days"
 
 
 def describe_time_to_capacity(trend: FloorTrend) -> str:
-    """'at this rate the floor reaches capacity in 60 h to 110 h, if growth stays linear'."""
+    """'at this rate the old generation is full in 60 h to 110 h, if growth stays linear'."""
     soonest = trend.hours_to_capacity_soonest
     if soonest is None:
         return ""
+    limit = trend.capacity_reached_first or "max heap"
+    subject = "the old generation" if limit == "old generation" else "the whole heap"
+    if soonest == 0:
+        return f"{subject} is already full after a Full GC"
     latest = trend.hours_to_capacity_latest
     if latest is None:
         span = f"{describe_hours(soonest)} or more"
@@ -746,7 +793,7 @@ def describe_time_to_capacity(trend: FloorTrend) -> str:
         span = f"about {describe_hours(soonest)}"
     else:
         span = f"{describe_hours(soonest)} to {describe_hours(latest)}"
-    return f"at this rate the floor reaches capacity in {span}, if growth stays linear"
+    return f"at this rate {subject} is full in {span}, if growth stays linear"
 
 
 def describe_trend_numbers(trend: FloorTrend) -> str:
@@ -2012,6 +2059,11 @@ def build_comprehensive_summary(
         heap=floor_heap,
         thresholds=thresholds,
         side_records=side_records,
+        initial_heap_kb=(
+            jvm_heap_config.initial_heap_size_bytes // 1024
+            if jvm_heap_config and jvm_heap_config.initial_heap_size_bytes
+            else None
+        ),
     )
     floor_trend.latest_run_only = jvm_run_count > 1
 

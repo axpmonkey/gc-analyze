@@ -16,13 +16,13 @@ from pydantic import BaseModel
 from . import __version__
 from .coverage import UNPARSED_WARNING_THRESHOLD_PCT
 from .findings import Status, build_diagnosis, build_findings, overall_status
-from .html_report import render_html
+from .html_report import clean_section, log_name_cleaner, render_html
 from .markdown import render_brief_markdown, render_markdown
 from .models import CandidateCoverage, FileCoverage, Finding, GCSummary, JVMRestart, SegmentInfo
 from .pipeline import AnalysisResult
 from .report import ReportContext, Section, build_sections
 
-REPORT_SCHEMA_VERSION = 1
+REPORT_SCHEMA_VERSION = 2
 
 
 class ReportDocument(BaseModel):
@@ -112,9 +112,12 @@ class AnalysisReport:
         return self.document().model_dump_json(indent=2) + "\n"
 
     def markdown(self, *, brief: bool = False) -> str:
-        """The full or brief Markdown report."""
+        """The full or brief Markdown report, with log file names but not their folders."""
         render = render_brief_markdown if brief else render_markdown
-        return render(self.sections)
+        clean = log_name_cleaner(
+            [loaded.path for loaded in self.result.files], hide_log_names=False
+        )
+        return render([clean_section(section, clean) for section in self.sections])
 
     def html(self, *, hide_log_names: bool = False) -> str:
         """The full report with a timeline picture, as one self-contained web page."""

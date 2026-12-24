@@ -703,6 +703,8 @@ class FloorTrend(BaseModel):
     slope_high_mb_per_hour: float | None = None
     hours_to_capacity_soonest: float | None = None
     hours_to_capacity_latest: float | None = None
+    # What fills up first at those slopes: the old generation or the whole heap
+    capacity_reached_first: Literal["old generation", "max heap"] | None = None
     # Floors the statistics were computed on (an even sample when there are very many)
     trend_sample_size: int = 0
     # True when the window spans several JVM runs and only the latest run's floors are used

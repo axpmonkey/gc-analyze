@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from html import escape
 from pathlib import Path
@@ -222,6 +223,17 @@ def log_name_cleaner(paths: list[Path], *, hide_log_names: bool) -> CleanText:
         "|".join(re.escape(key) for key in sorted(replacements, key=len, reverse=True))
     )
     return lambda text: found.sub(lambda match: replacements[match[0]], text)
+
+
+def clean_section(section: Section, clean: CleanText) -> Section:
+    """The section with ``clean`` applied to all of its text."""
+    return replace(
+        section,
+        text=clean(section.text),
+        rows=[(clean(label), clean(value)) for label, value in section.rows],
+        table_rows=[[clean(cell) for cell in row] for row in section.table_rows],
+        items=[clean(item) for item in section.items],
+    )
 
 
 def render_html(
