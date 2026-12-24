@@ -1,24 +1,170 @@
 # gc-analyze
 
-`gc-analyze` reads Java garbage collection (GC) logs and reports pause times, heap pressure,
-and signs of growing memory retention. Use it to investigate application stalls, frequent Full
-GCs, or a JVM that appears to be running out of heap.
+`gc-analyze` reads Java garbage collection (GC) logs and shows what the collector did to your
+application: how long it was stopped, how full the heap was, and whether memory use keeps
+growing. Use it to investigate application stalls, frequent Full GCs, or a JVM that seems to be
+running out of heap.
 
-The report lists findings with their evidence and a suggested action for each. Read it in the
-terminal, or save it as Markdown or JSON. You can also export every pause as JSON Lines for a
-timeline tool.
+It gives you:
 
-## Install
+- **Findings**, each with its evidence, a confidence level and, where there is one, a suggested
+  action.
+- **An interactive timeline** of heap use, pauses, Full GCs and JVM restarts.
+- **Reports** as a web page, Markdown or JSON.
 
-You need [uv](https://docs.astral.sh/uv/). You do not need Java to analyze a log.
+It reads logs from Java 8 and from JDK 9 and later, written by the G1, Parallel, CMS or Serial
+collector. Logs are analyzed on your own computer and are never uploaded. You do not need Java.
+
+## Choose how to run it
+
+| | Best for | You need |
+|---|---|---|
+| [**Windows program**](#windows-program) | Most people: open a log, explore the timeline, export a report | 64-bit Windows 10 (1809 or later) or Windows 11 |
+| [**Terminal, with uv**](#run-from-a-terminal-with-uv) | macOS and Linux, scripts, monitoring, time windows and custom limits | [uv](https://docs.astral.sh/uv/) |
+
+Both use the same analysis, so with the same settings they reach the same conclusions. The
+[window can also be installed with uv](#the-window-on-macos-linux-or-windows) on macOS and Linux.
+
+## Windows program
+
+### Download and start
+
+1. Download `gc-analyze-gui.exe` from the
+   [latest release](https://github.com/axpmonkey/gc-analyze/releases/latest). It is one file:
+   there is nothing to install, and it does not need Python.
+2. Optional but recommended: check the download. In PowerShell, in the folder you saved it to:
+
+   ```powershell
+   (Get-FileHash .\gc-analyze-gui.exe -Algorithm SHA256).Hash
+   ```
+
+   Compare the result with `gc-analyze-gui.exe.sha256` on the release page. Upper and lower case
+   do not matter.
+3. Double-click the file. It is not code-signed, so Windows SmartScreen may warn you. If the
+   checksum matches, choose **More info**, then **Run anyway**.
+
+To update, download the new release and replace the file. To remove the program, delete the file.
+
+### Open a log
+
+Use any of these:
+
+- Choose **Open** (Ctrl+O).
+- Drag a log onto the window.
+- Drag a log onto the `gc-analyze-gui.exe` icon.
+- Start it from a terminal: `.\gc-analyze-gui.exe "C:\Logs\Java App\gc.log"`
+
+Select rotated files (`gc.log.0`, `gc.log.1`, ...) **together**; they are put in time order for you.
+Gzip-compressed files open directly. Open the logs of one JVM at a time. See
+[Supply the right files](#supply-the-right-files).
+
+### Find your way around
+
+The line at the top gives the overall status, then the collector, the number of pauses, the
+longest pause, the share of time paused and any GC lines that were not understood.
+
+| Status | Meaning |
+|---|---|
+| **No problems found** | Nothing passed a warning limit. Check **Data Notes** for what the log could not show. |
+| **Warnings** | At least one measurement passed a warning limit. |
+| **Critical** | At least one finding needs prompt attention. |
+
+| Tab | Question it answers |
+|---|---|
+| **Timeline** | When did it happen, and what was the heap doing at the time? |
+| **Summary** | What is wrong, what is the evidence, and what should I do? Also has data notes, parsing coverage, JVM restarts and JVM settings. |
+| **Pauses** | How long are the pauses, and is a long one rare or typical? |
+| **Causes** | What triggered the collections, and which cause cost the most time? |
+| **Memory** | How full did the heap and each space get? Is memory use rising? |
+| **Events** | What are the details of each pause? Click a heading to sort; double-click a pause to see it on the timeline. |
+
+### Use the timeline
+
+- **Zoom** with the mouse wheel and **drag** to move. **Reset zoom** (Ctrl+0) shows the whole log.
+- **Point at a pause** to read its time, kind, cause, length, heap before and after, and line in
+  the log. When many pauses share one spot, you see the longest; zoom in to separate them.
+- **Switch series on and off** in the list on the left. A greyed-out switch means the log has no
+  data for it; hold the pointer over it for the reason.
+- **Log scale** makes short pauses readable next to very long ones.
+
+**Timeline shows** has ready-made views:
+
+| View | Shows |
+|---|---|
+| **Overview** | Heap use, max heap and every pause |
+| **Memory leak** | Heap after GC, heap floor and its trend, old generation and metaspace |
+| **Long pauses** | Every pause, share of time paused, and concurrent cycles |
+| **Everything** | All series |
+
+Every view also marks Full GCs and JVM restarts. The **heap floor** is the memory still in use
+after collections that clear out the old generation. It is the best sign in a GC log of how much
+memory the application really holds. With some collectors it measures the old generation only, and
+the switch is then named for that.
+
+### JVM restarts
+
+When a log covers more than one run of the JVM, the window opens the latest one. Use **JVM run** to
+choose another, or **All runs** to see them on one timeline with each restart marked and the gap in
+the log shaded. Logs that record only JVM uptime have no **All runs** choice, because their runs
+cannot be placed on one clock. See [JVM restarts](#analyze-rotated-files-and-jvm-restarts) for what
+a restart can and cannot tell you.
+
+### Export a report
+
+Choose **Export report** (Ctrl+S). The report covers the JVM run on screen.
+
+| Format | Use it for |
+|---|---|
+| **Web page** (`.html`) | Sending to other people. One file with the findings, tables and a timeline picture; opens in any browser. |
+| **Web page without log file names** (`.html`) | The same, with each file name replaced by `log 1`, `log 2`, ... |
+| **Markdown** (`.md`) | Tickets and wikis; has every table row. |
+| **JSON** (`.json`) | Scripts and dashboards. |
+
+The ending of the file name decides the format, so check that it matches the format you chose.
+
+Read a report before you share it. The web page never shows the log's folder, but dates, JVM
+settings and quoted log lines stay in, even without file names. The Markdown and JSON reports are
+not cleaned in this way.
+
+### What only the terminal can do
+
+The window always uses the `server` pause limits and the default thresholds. Use
+[the terminal](#run-from-a-terminal-with-uv) to:
+
+- analyze only a time window (`--start`, `--end`)
+- use the limits for batch work (`--workload batch`) or your own heap limits
+- supply a maximum heap or JVM start time that the log does not record
+- export every pause as JSON Lines, or run the analysis from a script or monitoring check
+
+## Work through a problem
+
+Start with the finding at the top of **Summary**, then confirm it on the timeline. A GC log shows
+what the collector did and when. It does not show which objects or code used the memory, so use it
+to decide where to look next.
+
+| What you see | Where to look | What it can mean |
+|---|---|---|
+| The application froze | **Events**, sorted by **Pause**. Compare the time with the freeze. | A pause at that moment explains it. If there is none, look at **Safepoint timing** in the report, then outside GC: locks, CPU, disk or a slow dependency. |
+| It is slow, but no single pause is long | **Timeline**, **Long pauses** view: **% of time paused** | Many short pauses add up. Compare the allocation rate and the size of the young generation. |
+| Full GCs are frequent | **Causes** | Under heap pressure, see how much memory each one frees. `System.gc()` points to code or a tool asking for them; `Metadata GC Threshold` points to class metadata, not the heap. |
+| Full GCs run back to back and free little | **Timeline**: heap before and after each one | The heap is nearly full of objects still in use. Expect long stalls or an `OutOfMemoryError`. Raise the heap or find what holds the memory. |
+| Memory might be leaking | **Timeline**, **Memory leak** view; **Memory** tab | A heap floor that keeps rising under steady load suggests growing retention. Confirm with a class histogram or heap dump. A floor that rises and then levels off is often a cache filling. |
+| The JVM restarted | **JVM Restarts** in **Summary** | Back-to-back Full GCs just before the end suggest memory trouble. The log cannot tell a crash from a planned restart. |
+
+Three habits prevent wrong conclusions:
+
+- **Judge memory by what is left after a GC, not before it.** A healthy heap fills up between
+  collections, so a sawtooth is normal. Its low points matter, above all after Full GCs.
+- **Look at the worst minutes, not only the average.** A JVM paused 0.5% of the day may have been
+  stopped for most of one five-minute period.
+- **Check what is missing.** **Data Notes** lists what the log could not show, and **Parsing
+  Coverage** shows how many GC lines were understood.
+
+## Run from a terminal with uv
+
+### Install the command
 
 1. Install uv.
-
-   On macOS or Linux:
-
-   ```sh
-   curl -LsSf https://astral.sh/uv/install.sh | sh
-   ```
 
    On Windows, in PowerShell:
 
@@ -26,16 +172,28 @@ You need [uv](https://docs.astral.sh/uv/). You do not need Java to analyze a log
    powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
    ```
 
-   For other methods, see the [uv installation guide](https://docs.astral.sh/uv/getting-started/installation/).
+   On macOS or Linux:
 
-2. Install gc-analyze:
+   ```sh
+   curl -LsSf https://astral.sh/uv/install.sh | sh
+   ```
+
+   For other methods, see the
+   [uv installation guide](https://docs.astral.sh/uv/getting-started/installation/).
+
+2. Install gc-analyze. This needs [Git](https://git-scm.com/):
 
    ```sh
    uv tool install git+https://github.com/axpmonkey/gc-analyze
    ```
 
-   uv selects a supported Python (3.14 or 3.15) and downloads it if none is installed, so
-   installation needs network access.
+   Without Git, install a release from its zip file instead:
+
+   ```sh
+   uv tool install https://github.com/axpmonkey/gc-analyze/archive/refs/tags/v7.1.0.zip
+   ```
+
+   uv selects a supported Python (3.14 or 3.15) and downloads it if none is installed.
 
 3. Check the installation:
 
@@ -45,44 +203,26 @@ You need [uv](https://docs.astral.sh/uv/). You do not need Java to analyze a log
 
    If the command is not found, run `uv tool update-shell` and open a new terminal.
 
-To upgrade, run `uv tool upgrade gc-analyze`. To remove it, run `uv tool uninstall gc-analyze`.
+To upgrade an installation made with Git, run `uv tool upgrade gc-analyze`. To upgrade one made from
+a zip file, install the new release's zip file. To remove either, run
+`uv tool uninstall gc-analyze`.
 
-### Run from a clone
-
-To work on the code, clone the repository and run the command through uv:
+To run it once without installing it:
 
 ```sh
-git clone https://github.com/axpmonkey/gc-analyze.git
-cd gc-analyze
-uv sync
-uv run gc-analyze analyze /path/to/gc.log
+uvx --from git+https://github.com/axpmonkey/gc-analyze gc-analyze analyze gc.log
 ```
 
-## Desktop window
+### The window on macOS, Linux or Windows
 
-The optional desktop window draws a log on a zoomable timeline: heap and max heap, each heap
-space, every pause by kind, the share of time paused, Full GCs, concurrent cycles and JVM
-restarts (set **JVM run** to **All runs**). Each can
-be switched on or off, and logs never leave your machine.
+Add the `gui` extra to install the window as well as the command:
 
-Further tabs hold the findings and full report (with HTML, Markdown and JSON export), pause lengths
-by range, pause causes, peak memory per space, and a sortable list of every pause;
-double-click one to see it on the timeline.
-
-```bash
+```sh
 uv tool install "gc-analyze[gui] @ git+https://github.com/axpmonkey/gc-analyze"
 gc-analyze-gui gc.log
 ```
 
-On Windows, `gc-analyze-gui.exe` from the
-[releases page](https://github.com/axpmonkey/gc-analyze/releases) needs no installation or
-Python. It is not code-signed, so Windows SmartScreen may warn the first time: compare the file
-with the published SHA-256, then choose **More info** and **Run anyway**.
-
-Without a file name it opens empty; drop a log on it. Anything a log does not record is greyed
-out, with the reason in its tooltip.
-
-## Quick start
+### Analyze a log
 
 ```sh
 gc-analyze analyze /path/to/gc.log
@@ -94,10 +234,8 @@ On Windows, quote a path that contains spaces:
 gc-analyze analyze "C:\Logs\Java App\gc.log"
 ```
 
-Read **Findings** and **Summary** first. Then check **Data Notes** and **Parsing Coverage** to
-see what the log could not show. The [exit code](#exit-codes) gives the overall result: `0`
-when nothing needs attention, `1` for warnings, `2` for critical findings, and `3` when the log
-could not be analyzed.
+The [exit code](#exit-codes) gives the overall result: `0` when nothing needs attention, `1` for
+warnings, `2` for critical findings, and `3` when the log could not be analyzed.
 
 This excerpt comes from a short Java 8 CMS log in which the old generation filled before
 concurrent cycles could finish:
@@ -117,6 +255,56 @@ concurrent cycles could finish:
 - [WARNING] GC pauses take 14.3% of the observed pause span [high confidence]. 0.848 s paused in 5.92 s
 - [INFO] Full GCs are being requested explicitly [high confidence]. 2 Full GC(s) not caused by heap pressure (2 System.gc()), 0.042 s paused in total
 ```
+
+## Get a useful log
+
+The report can only be as complete as the log. If you can choose the JVM's logging options, these
+give the most complete report. Adjust the path and rotation sizes to suit.
+
+Java 8:
+
+```text
+-Xloggc:/path/to/gc.log -XX:+PrintGCDetails -XX:+PrintGCDateStamps -XX:+PrintGCTimeStamps
+-XX:+PrintGCApplicationStoppedTime -XX:+PrintCommandLineFlags
+-XX:+UseGCLogFileRotation -XX:NumberOfGCLogFiles=10 -XX:GCLogFileSize=50M
+```
+
+JDK 9 and later:
+
+```text
+-Xlog:gc*,safepoint:file=/path/to/gc.log:time,uptime,level,tags:filecount=10,filesize=50m
+```
+
+- Datestamps (`-XX:+PrintGCDateStamps` or the `time` decorator) give each pause a clock time,
+  which time windows and event export need.
+- Stopped-time and safepoint lines show application stops that are not GC pauses.
+- `-XX:+PrintCommandLineFlags` records the maximum heap and marks each JVM start.
+- On Java 8, `-XX:+PrintHeapAtGC` adds the survivor-space occupancy needed to detect premature
+  promotion.
+
+### Supply the right files
+
+- **One JVM at a time.** Supply the log files of one JVM, including its rotated files. Analyze
+  files from different collectors or different JVMs separately.
+- **Compressed files.** Gzip-compressed files, such as `gc.log.3.gz`, are read directly.
+- **Large files.** Files are read line by line and are never held in memory, so memory use
+  depends on the number of GC pauses, not on the file size. A multi-gigabyte `catalina.out` is
+  fine.
+- **Startup lines.** Keep the JVM startup lines at the top of the log when you can. They record
+  the maximum heap and the JVM configuration that several findings depend on.
+- **Clock time.** Logs with datestamps and logs with only JVM uptime are both supported. A time
+  window or an event export needs clock time: use a log with datestamps, or supply the JVM start
+  time with `--jvm-start` in the terminal.
+
+### Tomcat `catalina.out`
+
+Without `-Xloggc`, Java 8 writes GC records to standard output, which Tomcat sends to
+`catalina.out`. Analyze that file directly: application lines are ignored, including text that
+another thread wrote into the middle of a GC record.
+
+Such a split record is recovered only when it has a datestamp (`-XX:+PrintGCDateStamps`). With
+uptime alone, the start of the record cannot be told apart from digits the application wrote,
+so the record is reported as not parsed rather than given a guessed time.
 
 ## Supported Java versions and collectors
 
@@ -160,56 +348,7 @@ CPU runs Serial unless a collector is selected.
 A Java 8 log written with `-XX:+PrintGC` alone gives pause times and heap sizes, but it often
 does not name the collector and has no generation sizes.
 
-### Recommended logging options
-
-These options give the most complete report. Adjust the path and rotation sizes to suit.
-
-Java 8:
-
-```text
--Xloggc:/path/to/gc.log -XX:+PrintGCDetails -XX:+PrintGCDateStamps -XX:+PrintGCTimeStamps
--XX:+PrintGCApplicationStoppedTime -XX:+PrintCommandLineFlags
--XX:+UseGCLogFileRotation -XX:NumberOfGCLogFiles=10 -XX:GCLogFileSize=50M
-```
-
-JDK 9 and later:
-
-```text
--Xlog:gc*,safepoint:file=/path/to/gc.log:time,uptime,level,tags:filecount=10,filesize=50m
-```
-
-- Datestamps (`-XX:+PrintGCDateStamps` or the `time` decorator) give each pause a clock time,
-  which time windows and event export need.
-- Stopped-time and safepoint lines show application stops that are not GC pauses.
-- `-XX:+PrintCommandLineFlags` records the maximum heap and marks each JVM start.
-- On Java 8, `-XX:+PrintHeapAtGC` adds the survivor-space occupancy needed to detect premature
-  promotion.
-
-## Supplying logs
-
-- **One JVM at a time.** Supply the log files of one JVM, including its rotated files. Analyze
-  files from different collectors or different JVMs separately.
-- **Compressed files.** Gzip-compressed files, such as `gc.log.3.gz`, are read directly.
-- **Large files.** Files are read line by line and are never held in memory, so memory use
-  depends on the number of GC pauses, not on the file size. A multi-gigabyte `catalina.out` is
-  fine.
-- **Startup lines.** Keep the JVM startup lines at the top of the log when you can. They record
-  the maximum heap and the JVM configuration that several findings depend on.
-- **Clock time.** Logs with datestamps and logs with only JVM uptime are both supported. A time
-  window or an event export needs clock time: use a log with datestamps, or supply the JVM start
-  time with `--jvm-start`.
-
-### Tomcat `catalina.out`
-
-Without `-Xloggc`, Java 8 writes GC records to standard output, which Tomcat sends to
-`catalina.out`. Analyze that file directly: application lines are ignored, including text that
-another thread wrote into the middle of a GC record.
-
-Such a split record is recovered only when it has a datestamp (`-XX:+PrintGCDateStamps`). With
-uptime alone, the start of the record cannot be told apart from digits the application wrote,
-so the record is reported as not parsed rather than given a guessed time.
-
-## Common tasks
+## Terminal tasks
 
 ### Save the report
 
@@ -463,6 +602,11 @@ keep the exit code and read the report.
 
 | Problem | What to check |
 |---|---|
+| Windows blocks the program | It is not code-signed. Check its SHA-256, then choose **More info** and **Run anyway**. On a managed computer, your IT team may have to allow it. |
+| The window says it could not analyze the log | Read the reason it gives, then check that the file is from a [supported collector](#collectors). |
+| A switch on the timeline is greyed out | The log does not record that data. Hold the pointer over the switch for the reason, and see [Get a useful log](#get-a-useful-log). |
+| An exported file has the wrong format | The ending of the file name decides the format: use `.html`, `.md` or `.json`. |
+| uv reports `Git executable not found` | Install Git, or [install from the zip file](#install-the-command). |
 | `gc-analyze` is not found | Run `uv tool update-shell`, then open a new terminal. |
 | `uv` is not found | Open a new terminal, then follow the PATH instructions from the uv installer. |
 | Unsupported format, or no usable GC events | Check that the file is an uncompressed or gzip-compressed text GC log from a collector and JDK in [Supported Java versions and collectors](#supported-java-versions-and-collectors). The error shows samples of lines that were not understood. |
@@ -495,6 +639,15 @@ The runs also cover:
 
 JDKs 9, 10, 12 to 16, 18 to 20, and 22 to 24 use the same unified logging and are supported,
 but their logs were not part of these tests.
+
+## Work on the code
+
+```sh
+git clone https://github.com/axpmonkey/gc-analyze.git
+cd gc-analyze
+uv run gc-analyze analyze /path/to/gc.log
+uv run --extra gui gc-analyze-gui /path/to/gc.log
+```
 
 ## License
 
