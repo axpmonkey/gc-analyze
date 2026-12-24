@@ -16,6 +16,7 @@ from pydantic import BaseModel
 from . import __version__
 from .coverage import UNPARSED_WARNING_THRESHOLD_PCT
 from .findings import Status, build_diagnosis, build_findings, overall_status
+from .html_report import render_html
 from .markdown import render_brief_markdown, render_markdown
 from .models import CandidateCoverage, FileCoverage, Finding, GCSummary, JVMRestart, SegmentInfo
 from .pipeline import AnalysisResult
@@ -114,6 +115,10 @@ class AnalysisReport:
         """The full or brief Markdown report."""
         render = render_brief_markdown if brief else render_markdown
         return render(self.sections)
+
+    def html(self, *, hide_log_names: bool = False) -> str:
+        """The full report with a timeline picture, as one self-contained web page."""
+        return render_html(self.result, self.findings, self.sections, hide_log_names=hide_log_names)
 
 
 def build_report(result: AnalysisResult) -> AnalysisReport:

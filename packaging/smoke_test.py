@@ -85,6 +85,9 @@ def main() -> int:
     if (folder / "window.png").stat().st_size == 0:
         print("The picture of the window is empty")
         return 1
+    if "<svg" not in (folder / "report.html").read_text(encoding="utf-8"):
+        print("The HTML report has no timeline")
+        return 1
     report = json.loads((folder / "report.json").read_text(encoding="utf-8"))
     if wrong := differences(report["summary"]):
         print("Wrong figures:", *wrong, sep="\n  ")

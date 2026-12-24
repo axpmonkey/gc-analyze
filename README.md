@@ -65,7 +65,7 @@ space, every pause by kind, the share of time paused, Full GCs, concurrent cycle
 restarts (set **JVM run** to **All runs**). Each can
 be switched on or off, and logs never leave your machine.
 
-Further tabs hold the findings and full report (with Markdown and JSON export), pause lengths
+Further tabs hold the findings and full report (with HTML, Markdown and JSON export), pause lengths
 by range, pause causes, peak memory per space, and a sortable list of every pause;
 double-click one to see it on the timeline.
 
@@ -219,6 +219,20 @@ Write the full report as Markdown, as well as showing it in the terminal:
 gc-analyze analyze gc.log --output gc-report.md
 ```
 
+Write one web page to email or open in any browser:
+
+```sh
+gc-analyze analyze gc.log --html gc-report.html
+```
+
+The page has the full report and a picture of heap use and pauses over time. It is a single file
+with no scripts, and opening it loads nothing from the internet. To make a PDF, print it and
+choose **Save as PDF**. Tables with over 200 rows are shortened, and their titles say so; the
+Markdown report has every row.
+
+The page shows the log's file name but never its folder. Add `--hide-log-names` to leave the name
+out too. Dates, JVM settings and quoted log lines stay in, so read the page before sharing it.
+
 Write a short Markdown summary (at most about 5 KB) for an incident record:
 
 ```sh
@@ -240,7 +254,7 @@ percentage of, such as `heap.max_heap_source`. `schema_version` changes whenever
 changes. With `--json -`, only the JSON goes to standard output; status messages go to standard
 error.
 
-The terminal, Markdown, brief, and JSON reports all come from the same analysis, so they always
+The terminal, HTML, Markdown, brief, and JSON reports all come from the same analysis, so they always
 agree. Output files are replaced in one step, so a reader never sees a half-written file. The
 destination directory must already exist.
 
@@ -364,6 +378,8 @@ Run `gc-analyze analyze --help` for the same list.
 |---|---|---|
 | `--output`, `-o` FILE | Write the report as Markdown | |
 | `--brief` | Write a short Markdown summary instead of the full report | |
+| `--html` FILE | Write the report as one web page, with a timeline picture | |
+| `--hide-log-names` | With `--html`, write `log 1` instead of the log file name | |
 | `--json` FILE | Write the report as JSON (`-` for standard output) | |
 | `--export-events` FILE | Write one JSON line per pause | |
 | `--host` NAME | Host name to put in exported events | |

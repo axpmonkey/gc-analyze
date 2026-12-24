@@ -60,8 +60,17 @@ SHOWN_SETTING = "timeline/shown"
 LOG_SCALE_SETTING = "timeline/log_pauses"
 CUSTOM_PRESET = "Custom"
 TIMELINE_TAB = "Timeline"
+HTML_FILES = "Web page (*.html)"
+HTML_NO_NAMES_FILES = "Web page without log file names (*.html)"
 MARKDOWN_FILES = "Markdown report (*.md)"
 JSON_FILES = "JSON data (*.json)"
+# Choices in the export dialog, in order, with the ending added to a name that has none
+EXPORT_SUFFIXES = {
+    HTML_FILES: ".html",
+    HTML_NO_NAMES_FILES: ".html",
+    MARKDOWN_FILES: ".md",
+    JSON_FILES: ".json",
+}
 WELCOME_TEXT = "Open a GC log, or drop one here."
 
 
@@ -382,24 +391,30 @@ class MainWindow(QMainWindow):
     def choose_export(self) -> None:
         """Ask where to save the report, and in which format."""
         name, chosen = QFileDialog.getSaveFileName(
-            self, "Export report", "gc-report.md", f"{MARKDOWN_FILES};;{JSON_FILES}"
+            self, "Export report", "gc-report.html", ";;".join(EXPORT_SUFFIXES)
         )
         if not name:
             return
         path = Path(name)
         if not path.suffix:
-            path = path.with_suffix(".json" if chosen == JSON_FILES else ".md")
+            path = path.with_suffix(EXPORT_SUFFIXES.get(chosen, ".html"))
         try:
-            self.export_report(path)
+            self.export_report(path, hide_log_names=chosen == HTML_NO_NAMES_FILES)
         except OSError as exc:
             QMessageBox.warning(self, "Export report", str(exc))
 
-    def export_report(self, path: Path) -> None:
-        """Write the report on screen: JSON for a .json name, otherwise Markdown."""
+    def export_report(self, path: Path, *, hide_log_names: bool = False) -> None:
+        """Write the report on screen, in the format the file name asks for (else Markdown)."""
         if self.report is None:
             return
-        is_json = path.suffix.lower() == ".json"
-        write_text_atomic(path, self.report.json() if is_json else self.report.markdown())
+        match path.suffix.lower():
+            case ".html" | ".htm":
+                text = self.report.html(hide_log_names=hide_log_names)
+            case ".json":
+                text = self.report.json()
+            case _:
+                text = self.report.markdown()
+        write_text_atomic(path, text)
 
     def _list_runs(self, result: AnalysisResult, data: TimelineData) -> None:
         shown = {event.segment for event in data.events}

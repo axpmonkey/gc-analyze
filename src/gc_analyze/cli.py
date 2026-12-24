@@ -95,6 +95,18 @@ def analyze(
             "terminal report)",
         ),
     ] = None,
+    html_output: Annotated[
+        Path | None,
+        typer.Option(
+            "--html", help="Write the report as one web page, with a timeline, to this file"
+        ),
+    ] = None,
+    hide_log_names: Annotated[
+        bool,
+        typer.Option(
+            "--hide-log-names", help='With --html: write "log 1" instead of the log file name'
+        ),
+    ] = False,
     export_events_path: Annotated[
         Path | None,
         typer.Option(
@@ -189,6 +201,8 @@ def analyze(
     Exit codes: 0 = OK, 1 = warning findings or incomplete parse, 2 = critical findings,
     3 = could not analyze (usage error, unreadable or unsupported log, failed output).
     """
+    if hide_log_names and html_output is None:
+        raise typer.BadParameter("--hide-log-names applies to --html, which is missing")
     profiler = cProfile.Profile() if profile else None
     if profiler:
         profiler.enable()
@@ -253,6 +267,9 @@ def analyze(
         if json_output is not None and not json_to_stdout:
             write_text_atomic(json_output, report.json())
             notify.print(f"[success]✓ JSON report written to {json_output}[/success]")
+        if html_output is not None:
+            write_text_atomic(html_output, report.html(hide_log_names=hide_log_names))
+            notify.print(f"[success]✓ HTML report written to {html_output}[/success]")
         if export_events_path is not None:
             max_heap_kb = summary.heap.max_heap_kb if summary.heap.max_heap_known else None
             written = export_events(

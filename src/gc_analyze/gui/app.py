@@ -29,6 +29,7 @@ def run_self_check(app: QApplication, window: MainWindow, folder: Path, logs: li
         app.processEvents()  # let the timeline draw before its picture is taken
         window.export_report(folder / "report.json")
         window.export_report(folder / "report.md")
+        window.export_report(folder / "report.html")
         saved = window.grab().save(str(folder / "window.png"))
         app.exit(0 if saved else 1)
 

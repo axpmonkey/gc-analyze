@@ -127,6 +127,19 @@ def render_markdown(sections: list[Section], generated: datetime | None = None) 
     return "".join(parts)
 
 
+def evenly_spaced_rows(section: Section, limit: int) -> Section:
+    """The table with ``limit`` of its rows, first and last kept; its title says so."""
+    rows = section.table_rows
+    step = (len(rows) - 1) / (limit - 1)
+    return Section(
+        id=section.id,
+        title=f"{section.title} ({limit} of {len(rows)}, evenly spaced)",
+        kind=section.kind,
+        headers=section.headers,
+        table_rows=[rows[round(index * step)] for index in range(limit)],
+    )
+
+
 def _brief_section(section: Section, detail: BriefDetail) -> Section:
     floors_limit = detail.floors
     if section.id == "findings" and section.findings:
@@ -172,16 +185,7 @@ def _brief_section(section: Section, detail: BriefDetail) -> Section:
             table_rows=rows,
         )
     if section.id == "floors" and len(section.table_rows) > floors_limit:
-        rows = section.table_rows
-        step = (len(rows) - 1) / (floors_limit - 1)
-        picked = [rows[round(i * step)] for i in range(floors_limit)]
-        return Section(
-            id=section.id,
-            title=f"{section.title} ({floors_limit} of {len(rows)}, evenly spaced)",
-            kind=section.kind,
-            headers=section.headers,
-            table_rows=picked,
-        )
+        return evenly_spaced_rows(section, floors_limit)
     if section.id == "config":
         rows = [(k, v) for k, v in section.rows if k.startswith(BRIEF_CONFIG_LABELS)]
         return Section(id=section.id, title="Key JVM Flags", kind="kv", rows=rows)
