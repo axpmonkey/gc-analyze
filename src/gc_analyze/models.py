@@ -42,6 +42,7 @@ class PauseRecord:
     heap_total: int | None = None
     young_before: int | None = None
     young_after: int | None = None
+    young_total: int | None = None
     eden_before: int | None = None
     eden_after: int | None = None
     survivor_before: int | None = None
@@ -114,6 +115,8 @@ class GCEvent:
 
     young_before_kb: KilobytesValue | None = None
     young_after_kb: KilobytesValue | None = None
+    # Allocated size of the young generation (not G1, which resizes it within the heap)
+    young_total_kb: KilobytesValue | None = None
     # The two parts of the young generation, when the log gives them separately (G1)
     eden_before_kb: KilobytesValue | None = None
     eden_after_kb: KilobytesValue | None = None
@@ -599,7 +602,8 @@ class SurvivorOverflow(BaseModel):
     young_gc_count: int  # young collections that logged survivor occupancy
     first_when: str
     last_when: str
-    survivor_capacity_kb: int
+    smallest_survivor_capacity_kb: int
+    survivor_capacity_kb: int  # the largest; adaptive sizing resizes the space
     promoted_kb: int  # old-generation growth across those collections
 
 

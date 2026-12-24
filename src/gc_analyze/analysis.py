@@ -155,7 +155,7 @@ def pause_stats(values: list[float]) -> PauseStats:
 
 
 # Trend statistics run on at most this many points (pairwise work grows with the square)
-TREND_MAX_POINTS = 400
+TREND_MAX_POINTS = 2500
 # z for a two-sided 90% interval
 SEN_INTERVAL_Z = 1.645
 
@@ -1320,6 +1320,7 @@ def find_survivor_overflow(
             young_gc_count=len(young),
             first_when=format_time(first.timestamp, first.wall_clock, first.uptime_seconds),
             last_when=format_time(last.timestamp, last.wall_clock, last.uptime_seconds),
+            smallest_survivor_capacity_kb=min(e.survivor_capacity_kb or 0 for e in overflowing),
             survivor_capacity_kb=max(e.survivor_capacity_kb or 0 for e in overflowing),
             promoted_kb=sum((e.old_after_kb or 0) - (e.old_before_kb or 0) for e in overflowing),
         ),
@@ -1335,9 +1336,12 @@ def _record_moment(record: SideRecord, use_wall_clock: bool) -> float | None:
 
 
 def compute_concurrent_stats(
-    records: list[SideRecord], runtime_seconds: float
+    records: list[SideRecord], runtime_seconds: float, seconds_in_span: float
 ) -> ConcurrentStats | None:
-    """Time the collector worked alongside the application (not counted in pause overhead)."""
+    """Time the collector worked alongside the application (not counted in pause overhead).
+
+    ``seconds_in_span`` is the part of that work inside the observed span; the share is of it.
+    """
     concurrent = [r for r in records if r.kind == "concurrent"]
     if not concurrent:
         return None
@@ -1354,7 +1358,9 @@ def compute_concurrent_stats(
         label=label,
         cycles=len(concurrent),
         total_seconds=total,
-        share_percentage=min(100.0, total / runtime_seconds * 100) if runtime_seconds else None,
+        share_percentage=min(100.0, seconds_in_span / runtime_seconds * 100)
+        if runtime_seconds
+        else None,
         average_seconds=total / len(concurrent),
         longest_seconds=max(r.seconds for r in concurrent),
         first_when=first.when,
@@ -2241,33 +2247,37 @@ def build_comprehensive_summary(
     summary.jvm_run_count = jvm_run_count
     summary.has_uptime = any(e.uptime_seconds is not None for e in events)
     summary.is_g1 = is_g1
-    concurrent_records = [
-        record
-        for record in side_records or []
-        if record.kind == "concurrent"
-        and (
-            (record.segment is None and lower is None and upper is None)
-            or (
-                origin is not None
-                and (span := run_spans.get(record.segment or latest_run)) is not None
-                and (
-                    (
-                        wall_clock
-                        and record.timestamp is not None
-                        and span[0] <= (record.timestamp - origin).total_seconds() <= span[1]
-                    )
-                    or (
-                        not wall_clock
-                        and record.uptime_seconds is not None
-                        and events
-                        and events[0].uptime_seconds is not None
-                        and span[0] <= record.uptime_seconds - events[0].uptime_seconds <= span[1]
-                    )
-                )
-            )
-        )
-    ]
-    summary.concurrent_stats = compute_concurrent_stats(concurrent_records, runtime_seconds)
+    # A cycle counts when any of it ran inside the observed span (the last one often ends just
+    # after the last pause); only the part inside counts towards the share of the window.
+    concurrent_records: list[SideRecord] = []
+    concurrent_seconds_in_span = 0.0
+    for record in side_records or []:
+        if record.kind != "concurrent":
+            continue
+        span = run_spans.get(record.segment or latest_run)
+        ended: float | None = None
+        if wall_clock and record.timestamp is not None and origin is not None:
+            ended = (record.timestamp - origin).total_seconds()
+        elif (
+            not wall_clock
+            and record.uptime_seconds is not None
+            and events
+            and events[0].uptime_seconds is not None
+        ):
+            ended = record.uptime_seconds - events[0].uptime_seconds
+        if origin is not None and span is not None and ended is not None:
+            started = ended - record.seconds
+            if ended < span[0] or started > span[1]:
+                continue
+            concurrent_seconds_in_span += min(ended, span[1]) - max(started, span[0])
+        elif record.segment is None and lower is None and upper is None:
+            concurrent_seconds_in_span += record.seconds
+        else:
+            continue
+        concurrent_records.append(record)
+    summary.concurrent_stats = compute_concurrent_stats(
+        concurrent_records, runtime_seconds, concurrent_seconds_in_span
+    )
     summary.safepoint_stats = compute_safepoint_stats(side_records or [], events, thresholds)
     summary.environment = environment
     summary.health_warnings, summary.data_notes = build_health_warnings(summary, thresholds)

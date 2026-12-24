@@ -18,6 +18,7 @@ from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QSplitter, QStyleOptionGraphicsItem, QVBoxLayout, QWidget
 
 from ..analysis import format_duration, format_size_kb, format_time, window_name
+from ..models import GCEvent
 from .choices import CYCLES_KEY, FULL_GC_KEY, PAUSE_SYMBOLS, Theme
 from .series import FloatArray, Panel, PlotSeries, TimelineData, paused_share
 
@@ -30,6 +31,7 @@ PANEL_TITLES: dict[Panel, str] = {
 PANEL_HEIGHTS: dict[Panel, int] = {"heap": 5, "spaces": 4, "pauses": 4, "share": 2}
 LEFT_AXIS_WIDTH = 76
 HOVER_REACH_PIXELS = 6
+NEIGHBORS_SHOWN = 15  # pauses on each side when jumping to one
 MIN_VISIBLE_SECONDS = 0.01
 # Log scale needs a floor: pauses logged as 0 cannot be placed on it
 LOG_FLOOR_SECONDS = 1e-6
@@ -365,6 +367,29 @@ class Timeline(QWidget):
             margin = max(0.5, (self.data.end - self.data.start) * 0.01)
             self.set_visible_range(self.data.start - margin, self.data.end + margin)
 
+    def show_pause(self, event: GCEvent) -> None:
+        """Zoom to ``event`` with its neighbors, and mark and describe it."""
+        if self.data is None:
+            return
+        starts, moment = self.data.pause_starts, event.pause_start.timestamp()
+        index = int(np.searchsorted(starts, moment))
+        last = starts.size - 1
+        neighbors = (
+            starts[max(0, index - NEIGHBORS_SHOWN)],
+            starts[min(last, index + NEIGHBORS_SHOWN)],
+        )
+        reach = max(
+            1.0,
+            event.pause_time_seconds * 2,
+            moment - float(neighbors[0]),
+            float(neighbors[1]) - moment,
+        )
+        self.set_visible_range(moment - reach, moment + reach)
+        for crosshair in self.crosshairs.values():
+            crosshair.setPos(moment)
+            crosshair.setVisible(True)
+        self.pause_described.emit(self.describe_event(event))
+
     def _fit_heights(self) -> None:
         """Scale each panel to what is visible in it; linear panels always start at zero."""
         if self.data is None:
@@ -431,9 +456,17 @@ class Timeline(QWidget):
         if found is None:
             return ""
         index, count = found
-        event = self.data.events[index]
+        text = self.describe_event(self.data.events[index])
+        if count > 1:
+            text += f"  ·  longest of {count:,} pauses here, zoom in to separate them"
+        return text
+
+    @staticmethod
+    def describe_event(event: GCEvent) -> str:
+        """One line: when, what, how long, what it did to the heap, where in the log."""
+        start = event.pause_start
         parts = [
-            format_time(event.pause_start, event.wall_clock, float(self.data.pause_starts[index])),
+            format_time(start, event.wall_clock, start.timestamp()),
             f"{event.gc_kind} ({event.cause or 'cause not logged'})",
             format_duration(event.pause_time_seconds),
         ]
@@ -445,8 +478,6 @@ class Timeline(QWidget):
             parts.append(f"heap {before} → {after} of {format_size_kb(event.heap_total_kb)}")
         if event.line_number is not None:
             parts.append(f"line {event.line_number:,}")
-        if count > 1:
-            parts.append(f"longest of {count:,} pauses here, zoom in to separate them")
         return "  ·  ".join(parts)
 
 

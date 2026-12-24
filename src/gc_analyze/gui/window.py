@@ -26,14 +26,19 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMessageBox,
     QScrollArea,
     QStackedWidget,
+    QTabWidget,
     QToolBar,
     QVBoxLayout,
     QWidget,
 )
 
 from ..analysis import format_duration
+from ..atomic import write_text_atomic
+from ..models import GCEvent
+from ..outputs import AnalysisReport, build_report
 from ..pipeline import AnalysisResult, run_analysis
 from .choices import (
     ALL_KEYS,
@@ -46,12 +51,16 @@ from .choices import (
     PRESETS,
     Theme,
 )
+from .pages import CausesPage, EventsPage, MemoryPage, PausesPage, SummaryPage
 from .series import TimelineData, build_timeline_data
 from .timeline import Timeline
 
 SHOWN_SETTING = "timeline/shown"
 LOG_SCALE_SETTING = "timeline/log_pauses"
 CUSTOM_PRESET = "Custom"
+TIMELINE_TAB = "Timeline"
+MARKDOWN_FILES = "Markdown report (*.md)"
+JSON_FILES = "JSON data (*.json)"
 WELCOME_TEXT = "Open a GC log, or drop one here."
 
 
@@ -59,7 +68,7 @@ WELCOME_TEXT = "Open a GC log, or drop one here."
 class LoadedAnalysis:
     """What the worker hands back to the window."""
 
-    result: AnalysisResult
+    report: AnalysisReport
     data: TimelineData
 
 
@@ -83,7 +92,7 @@ class AnalysisTask(QRunnable):
     def run(self) -> None:
         try:
             result = run_analysis(self._paths, segment=self._segment)
-            loaded = LoadedAnalysis(result, build_timeline_data(result))
+            loaded = LoadedAnalysis(build_report(result), build_timeline_data(result))
         except (ValueError, OSError) as exc:
             self.signals.failed.emit(self._request, str(exc))
         except Exception as exc:  # a worker must report every failure or the window waits on
@@ -122,6 +131,14 @@ class MainWindow(QMainWindow):
         self.headline = QLabel()
         self.readout = QLabel()
         self.message = QLabel(WELCOME_TEXT)
+        self.summary_page = SummaryPage()
+        self.pauses_page = PausesPage()
+        self.causes_page = CausesPage()
+        self.memory_page = MemoryPage()
+        self.events_page = EventsPage()
+        self.tabs = QTabWidget()
+        self.export_action = QAction("Export report…", self)
+        self.report: AnalysisReport | None = None
         self._pages = QStackedWidget()
         self._paths: list[Path] = []
         self._request = 0
@@ -147,13 +164,17 @@ class MainWindow(QMainWindow):
         open_action.setShortcut(QKeySequence(QKeySequence.StandardKey.Open))
         open_action.triggered.connect(self.choose_files)
         toolbar.addAction(open_action)
+        self.export_action.setShortcut(QKeySequence(QKeySequence.StandardKey.Save))
+        self.export_action.setEnabled(False)
+        self.export_action.triggered.connect(self.choose_export)
+        toolbar.addAction(self.export_action)
         toolbar.addSeparator()
         toolbar.addWidget(QLabel(" JVM run "))
         toolbar.addWidget(self.run_choice)
         self.run_choice.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         self.run_choice.setEnabled(False)
         self.run_choice.activated.connect(self._run_chosen)
-        toolbar.addWidget(QLabel("  Show "))
+        toolbar.addWidget(QLabel("  Timeline shows "))
         self.preset_choice.addItems([*PRESETS, CUSTOM_PRESET])
         self.preset_choice.activated.connect(self._preset_chosen)
         toolbar.addWidget(self.preset_choice)
@@ -174,15 +195,25 @@ class MainWindow(QMainWindow):
 
         plot_side = QWidget()
         plot_layout = QVBoxLayout(plot_side)
-        plot_layout.addWidget(self.headline)
         plot_layout.addWidget(self.timeline, 1)
         plot_layout.addWidget(self.readout)
 
-        analysis_page = QWidget()
-        page_layout = QHBoxLayout(analysis_page)
+        timeline_page = QWidget()
+        page_layout = QHBoxLayout(timeline_page)
         page_layout.setContentsMargins(0, 0, 0, 0)
         page_layout.addWidget(self._build_choices())
         page_layout.addWidget(plot_side, 1)
+        self.tabs.addTab(timeline_page, TIMELINE_TAB)
+        self.tabs.addTab(self.summary_page, "Summary")
+        self.tabs.addTab(self.pauses_page, "Pauses")
+        self.tabs.addTab(self.causes_page, "Causes")
+        self.tabs.addTab(self.memory_page, "Memory")
+        self.tabs.addTab(self.events_page, "Events")
+        self.events_page.pause_chosen.connect(self._show_pause)
+        analysis_page = QWidget()
+        analysis_layout = QVBoxLayout(analysis_page)
+        analysis_layout.addWidget(self.headline)
+        analysis_layout.addWidget(self.tabs, 1)
         self._pages.addWidget(self.message)
         self._pages.addWidget(analysis_page)
         self.setCentralWidget(self._pages)
@@ -306,12 +337,15 @@ class MainWindow(QMainWindow):
         if request != self._request:
             return  # another log was opened in the meantime
         self._label_choices(loaded.data)
-        self._list_runs(loaded.result, loaded.data)
+        self._list_runs(loaded.report.result, loaded.data)
         self.readout.setText("Move over the timeline to read a pause. Scroll to zoom, drag to pan.")
-        self.headline.setText(describe_analysis(loaded.result, loaded.data))
+        self.headline.setText(describe_analysis(loaded.report.result, loaded.data))
         self.setWindowTitle(f"{', '.join(path.name for path in self._paths)} - gc-analyze")
         self._pages.setCurrentIndex(1)
         self.timeline.set_data(loaded.data)
+        self.report = loaded.report
+        self._fill_tabs(loaded.report)
+        self.export_action.setEnabled(True)
         self.analysis_shown.emit()
 
     @Slot(int, str)
@@ -319,9 +353,49 @@ class MainWindow(QMainWindow):
         self._tasks.pop(request, None)
         if request != self._request:
             return
+        self.report = None
+        self.export_action.setEnabled(False)
         self.message.setText(f"Could not analyze this log.\n\n{text}\n\n{WELCOME_TEXT}")
         self.setWindowTitle("gc-analyze")
         self.analysis_failed.emit(text)
+
+    def _fill_tabs(self, report: AnalysisReport) -> None:
+        theme = self.timeline.theme
+        self.summary_page.show_report(report, theme)
+        self.pauses_page.show_report(report, theme)
+        self.causes_page.show_report(report, theme)
+        self.memory_page.show_report(report, theme)
+        self.events_page.show_report(report, theme)
+
+    @Slot(object)
+    def _show_pause(self, event: GCEvent) -> None:
+        self.tabs.setCurrentIndex(0)
+        self.timeline.show_pause(event)
+
+    # ---------------------------------------------------------------- export
+
+    @Slot()
+    def choose_export(self) -> None:
+        """Ask where to save the report, and in which format."""
+        name, chosen = QFileDialog.getSaveFileName(
+            self, "Export report", "gc-report.md", f"{MARKDOWN_FILES};;{JSON_FILES}"
+        )
+        if not name:
+            return
+        path = Path(name)
+        if not path.suffix:
+            path = path.with_suffix(".json" if chosen == JSON_FILES else ".md")
+        try:
+            self.export_report(path)
+        except OSError as exc:
+            QMessageBox.warning(self, "Export report", str(exc))
+
+    def export_report(self, path: Path) -> None:
+        """Write the report on screen: JSON for a .json name, otherwise Markdown."""
+        if self.report is None:
+            return
+        is_json = path.suffix.lower() == ".json"
+        write_text_atomic(path, self.report.json() if is_json else self.report.markdown())
 
     def _list_runs(self, result: AnalysisResult, data: TimelineData) -> None:
         shown = {event.segment for event in data.events}
@@ -346,6 +420,8 @@ class MainWindow(QMainWindow):
         self.timeline.set_theme(current_theme())
         if self.timeline.data is not None:
             self._label_choices(self.timeline.data)
+        if self.report is not None:
+            self._fill_tabs(self.report)
 
     @override
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:

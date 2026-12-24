@@ -100,6 +100,7 @@ def normalize_event(
         heap_total_kb=heap_total,
         young_before_kb=record.young_before,
         young_after_kb=record.young_after,
+        young_total_kb=record.young_total,
         eden_before_kb=record.eden_before,
         eden_after_kb=record.eden_after,
         survivor_before_kb=record.survivor_before,

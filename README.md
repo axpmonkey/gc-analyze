@@ -58,11 +58,15 @@ uv sync
 uv run gc-analyze analyze /path/to/gc.log
 ```
 
-## Desktop timeline
+## Desktop window
 
 The optional desktop window draws a log on a zoomable timeline: heap and max heap, each heap
 space, every pause by kind, the share of time paused, Full GCs and concurrent cycles. Each can
 be switched on or off, and logs never leave your machine.
+
+Further tabs hold the findings and full report (with Markdown and JSON export), pause lengths
+by range, pause causes, peak memory per space, and a sortable list of every pause;
+double-click one to see it on the timeline.
 
 ```bash
 uv tool install "gc-analyze[gui] @ git+https://github.com/axpmonkey/gc-analyze"

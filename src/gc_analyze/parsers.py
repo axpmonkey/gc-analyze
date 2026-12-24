@@ -446,6 +446,7 @@ class ParallelGCParser(_LegacyParserBase):
             heap_total=heap[2],
             young_before=young[0],
             young_after=young[1],
+            young_total=young[2],
             old_before=old[0],
             old_after=old[1],
             old_total=old[2],
@@ -536,7 +537,7 @@ class GenerationalGCParser(_LegacyParserBase):
             concurrent_mode_failure="concurrent mode failure" in oflag,
         )
         if young is not None:
-            event.young_before, event.young_after = young[0], young[1]
+            event.young_before, event.young_after, event.young_total = young
         if has_old:
             event.old_before = int(match.group("ob"))
             event.old_after = int(match.group("oa"))
@@ -1022,7 +1023,7 @@ def unified_detail(
 
         def apply_generation(event: PauseRecord) -> None:
             if young:
-                event.young_before, event.young_after = sizes[0], sizes[1]
+                event.young_before, event.young_after, event.young_total = sizes
                 if parts:
                     event.eden_before, event.eden_after = parts[0], parts[1]
                     event.survivor_before, event.survivor_after = parts[2], parts[3]

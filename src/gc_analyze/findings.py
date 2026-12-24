@@ -662,7 +662,9 @@ def build_findings(
     # ---- premature promotion
     overflow = summary.survivor_overflow
     if (taken := warnings.claim("survivor_overflow")) and overflow is not None:
-        survivor = _size(overflow.survivor_capacity_kb)
+        smallest = _size(overflow.smallest_survivor_capacity_kb)
+        largest = _size(overflow.survivor_capacity_kb)
+        survivor = largest if smallest == largest else f"between {smallest} and {largest}"
         survivor_advice = advice_for(
             "survivor_overflow_parallel" if is_parallel else "survivor_overflow", major
         )
@@ -673,7 +675,7 @@ def build_findings(
                 when=f"{overflow.first_when} to {overflow.last_when}",
                 evidence=[
                     *[w.text for w in taken],
-                    f"The survivor space was {survivor} and full after each of them",
+                    f"The survivor space was {survivor}, and at least 99% full after each of them",
                 ],
                 confidence="medium",
                 action=(SECONDARY_NOTE if exhausted else "")
