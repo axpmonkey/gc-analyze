@@ -175,14 +175,15 @@ it began and the figures before and after.
   uptime.
 - It needs at least 120 pauses of that kind, a change of at least 1.5 times and 0.05 s, and a
   difference that holds in nearly all of the log on each side. A short spike does not count.
-- It is a warning only when pauses became longer, now reach half the P99 warning limit, and the log
-  covers at least 24 hours on each side. Otherwise it is information.
+- It is a warning only when pauses became longer, now reach half the P99 warning limit (0.5 s by
+  default, 2.5 s with `--workload batch`), and the log covers at least 24 hours on each side.
+  Otherwise it is information.
 - The finding says so when a daily or weekly load pattern could also explain the change.
 
 ## Work through a problem
 
-Start with the finding at the top of **Summary**, then confirm it on the timeline. A GC log shows
-what the collector did and when. It does not show which objects or code used the memory, so use it
+Start with **What Happened** at the top of **Summary**, or with the first finding when the report
+has no such section. Then confirm it on the timeline. A GC log shows what the collector did and when. It does not show which objects or code used the memory, so use it
 to decide where to look next.
 
 | What you see | Where to look | What it can mean |
@@ -654,6 +655,7 @@ keep the exit code and read the report.
 | Windows blocks the program | It is not code-signed. Check its SHA-256, then choose **More info** and **Run anyway**. On a managed computer, your IT team may have to allow it. |
 | The window says it could not analyze the log | Read the reason it gives, then check that the file is from a [supported collector](#collectors). |
 | A switch on the timeline is greyed out | The log does not record that data. Hold the pointer over the switch for the reason, and see [Get a useful log](#get-a-useful-log). |
+| **Analyze this range** is greyed out | Zoom in on the timeline first. A log with JVM uptime only has no dates to select a range by; add datestamps to the JVM's logging options. |
 | An exported file has the wrong format | The ending of the file name decides the format: use `.html`, `.md` or `.json`. |
 | uv reports `Git executable not found` | Install Git, or [install from the zip file](#install-the-command). |
 | `gc-analyze` is not found | Run `uv tool update-shell`, then open a new terminal. |
