@@ -107,7 +107,9 @@ def table_view[Row](model: RowsModel[Row]) -> QTableView:
     view.setShowGrid(False)
     view.setWordWrap(False)
     view.verticalHeader().hide()
+    view.verticalHeader().setDefaultSectionSize(view.fontMetrics().height() + 14)
     header = view.horizontalHeader()
+    header.setHighlightSections(False)
     header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
     header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)  # as given until a click
     header.setSortIndicatorClearable(False)
@@ -188,7 +190,10 @@ class BarList(QWidget):
                     continue
                 width = max(1.0, amount / largest * room)  # never invisible when not zero
                 painter.setBrush(brush)
-                painter.drawRoundedRect(QRectF(left, bar_top, width, self.BAR_HEIGHT), 2, 2)
+                radius = min(width, self.BAR_HEIGHT) / 2
+                painter.drawRoundedRect(
+                    QRectF(left, bar_top, width, self.BAR_HEIGHT), radius, radius
+                )
                 end = max(end, left + width)
             painter.setPen(ink)
             painter.drawText(

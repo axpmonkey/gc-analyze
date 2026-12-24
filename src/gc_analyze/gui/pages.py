@@ -29,6 +29,7 @@ from .document import (
     sections_html,
     summary_html,
 )
+from .style import ChoiceBox
 from .tables import (
     CauseTotals,
     PauseRange,
@@ -137,12 +138,13 @@ class PausesPage(BarsPage[PauseRange]):
         )
         self._events: list[GCEvent] = []
         self._color = "#000000"
-        self.kind = QComboBox()
+        self.kind = ChoiceBox()
         self.range_ms = QDoubleSpinBox()
         self.range_ms.setRange(0.1, 1_000_000)
         self.range_ms.setDecimals(1)
         self.range_ms.setSuffix(" ms")
         self.range_ms.setKeyboardTracking(False)
+        self.range_ms.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
         self.controls.addWidget(QLabel("Show"))
         self.controls.addWidget(self.kind)
         self.controls.addWidget(QLabel("  Range width"))
@@ -280,7 +282,7 @@ class EventsPage(QWidget):
         self._events: list[GCEvent] = []
         self.model: RowsModel[GCEvent] = RowsModel(_event_columns())
         self.table: QTableView = table_view(self.model)
-        self.kind = QComboBox()
+        self.kind = ChoiceBox()
         self.kind.activated.connect(self._kind_chosen)
         self.table.activated.connect(self._row_activated)
         self.table.doubleClicked.connect(self._row_activated)

@@ -10,23 +10,20 @@ from typing import cast, override
 from PySide6.QtCore import QObject, QRunnable, QSettings, Qt, QThreadPool, Signal, Slot
 from PySide6.QtGui import (
     QAction,
-    QColor,
     QDragEnterEvent,
     QDropEvent,
     QGuiApplication,
-    QIcon,
     QKeySequence,
-    QPixmap,
 )
 from PySide6.QtWidgets import (
-    QCheckBox,
     QComboBox,
     QFileDialog,
-    QGroupBox,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QMainWindow,
     QMessageBox,
+    QPushButton,
     QScrollArea,
     QStackedWidget,
     QTabWidget,
@@ -37,6 +34,7 @@ from PySide6.QtWidgets import (
 
 from ..analysis import format_duration
 from ..atomic import write_text_atomic
+from ..findings import overall_status
 from ..models import GCEvent
 from ..outputs import AnalysisReport, build_report
 from ..pipeline import AnalysisResult, run_analysis
@@ -52,8 +50,10 @@ from .choices import (
     RESTART_KEY,
     Theme,
 )
+from .document import STATUS_TEXT
 from .pages import CausesPage, EventsPage, MemoryPage, PausesPage, SummaryPage
 from .series import TimelineData, build_timeline_data
+from .style import ChoiceBox, Switch, style_sheet
 from .timeline import Timeline
 
 SHOWN_SETTING = "timeline/shown"
@@ -117,11 +117,13 @@ def current_theme() -> Theme:
     return DARK if dark else LIGHT
 
 
-def swatch(color: str) -> QIcon:
-    """A small filled square, so each checkbox doubles as the legend."""
-    pixmap = QPixmap(12, 12)
-    pixmap.fill(QColor(color))
-    return QIcon(pixmap)
+def card(*, margin: int = 10) -> tuple[QFrame, QVBoxLayout]:
+    """A rounded panel and its layout."""
+    frame = QFrame()
+    frame.setObjectName("card")
+    layout = QVBoxLayout(frame)
+    layout.setContentsMargins(margin, margin, margin, margin)
+    return frame, layout
 
 
 class MainWindow(QMainWindow):
@@ -134,13 +136,15 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.settings = settings or QSettings("gc-analyze", "gc-analyze")
         self.timeline = Timeline(current_theme())
-        self.checkboxes: dict[str, QCheckBox] = {}
-        self.run_choice = QComboBox()
-        self.preset_choice = QComboBox()
-        self.log_scale = QCheckBox("Log scale")
+        self.checkboxes: dict[str, Switch] = {}
+        self.run_choice = ChoiceBox()
+        self.preset_choice = ChoiceBox()
+        self.log_scale = Switch("Log scale")
+        self.status = QLabel()
         self.headline = QLabel()
         self.readout = QLabel()
         self.message = QLabel(WELCOME_TEXT)
+        self.open_button = QPushButton("Open a log…")
         self.summary_page = SummaryPage()
         self.pauses_page = PausesPage()
         self.causes_page = CausesPage()
@@ -162,6 +166,7 @@ class MainWindow(QMainWindow):
         self._build_body()
         self.log_scale.setChecked(self.settings.value(LOG_SCALE_SETTING, "false") == "true")
         self._set_choices(self._saved_choices())
+        self._apply_theme(current_theme())
         QGuiApplication.styleHints().colorSchemeChanged.connect(self._color_scheme_changed)
 
     # ---------------------------------------------------------------- layout
@@ -174,6 +179,7 @@ class MainWindow(QMainWindow):
         open_action.setShortcut(QKeySequence(QKeySequence.StandardKey.Open))
         open_action.triggered.connect(self.choose_files)
         toolbar.addAction(open_action)
+        toolbar.widgetForAction(open_action).setObjectName("primary")
         self.export_action.setShortcut(QKeySequence(QKeySequence.StandardKey.Save))
         self.export_action.setEnabled(False)
         self.export_action.triggered.connect(self.choose_export)
@@ -200,44 +206,84 @@ class MainWindow(QMainWindow):
         self.message.setTextFormat(Qt.TextFormat.PlainText)
         self.headline.setTextFormat(Qt.TextFormat.PlainText)
         self.readout.setTextFormat(Qt.TextFormat.PlainText)
-        self.readout.setMinimumHeight(self.readout.fontMetrics().height() + 8)
+        self.readout.setMinimumHeight(self.readout.fontMetrics().height() + 12)
+        self.headline.setObjectName("headline")
+        self.readout.setObjectName("readout")
+        self.message.setObjectName("welcome")
+        self.status.setObjectName("status")
         self.timeline.pause_described.connect(self.readout.setText)
 
-        plot_side = QWidget()
-        plot_layout = QVBoxLayout(plot_side)
+        plot_side, plot_layout = card()
         plot_layout.addWidget(self.timeline, 1)
         plot_layout.addWidget(self.readout)
 
         timeline_page = QWidget()
         page_layout = QHBoxLayout(timeline_page)
         page_layout.setContentsMargins(0, 0, 0, 0)
+        page_layout.setSpacing(12)
         page_layout.addWidget(self._build_choices())
         page_layout.addWidget(plot_side, 1)
         self.tabs.addTab(timeline_page, TIMELINE_TAB)
-        self.tabs.addTab(self.summary_page, "Summary")
-        self.tabs.addTab(self.pauses_page, "Pauses")
-        self.tabs.addTab(self.causes_page, "Causes")
-        self.tabs.addTab(self.memory_page, "Memory")
-        self.tabs.addTab(self.events_page, "Events")
+        for page, title in (
+            (self.summary_page, "Summary"),
+            (self.pauses_page, "Pauses"),
+            (self.causes_page, "Causes"),
+            (self.memory_page, "Memory"),
+            (self.events_page, "Events"),
+        ):
+            frame, frame_layout = card(margin=4)
+            frame_layout.addWidget(page)
+            self.tabs.addTab(frame, title)
         self.events_page.pause_chosen.connect(self._show_pause)
+        self.tabs.setDocumentMode(True)
+        self.tabs.tabBar().setDrawBase(False)
         analysis_page = QWidget()
+        analysis_page.setObjectName("analysis")
         analysis_layout = QVBoxLayout(analysis_page)
-        analysis_layout.addWidget(self.headline)
+        analysis_layout.setContentsMargins(16, 8, 16, 16)
+        analysis_layout.setSpacing(10)
+        heading = QHBoxLayout()
+        heading.setSpacing(12)
+        heading.addWidget(self.status)
+        heading.addWidget(self.headline, 1)
+        analysis_layout.addLayout(heading)
         analysis_layout.addWidget(self.tabs, 1)
-        self._pages.addWidget(self.message)
+        self._pages.addWidget(self._build_welcome())
         self._pages.addWidget(analysis_page)
         self.setCentralWidget(self._pages)
 
+    def _build_welcome(self) -> QWidget:
+        page = QWidget()
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(48, 32, 48, 48)
+        area = QFrame()
+        area.setObjectName("dropArea")
+        layout = QVBoxLayout(area)
+        layout.setContentsMargins(32, 32, 32, 32)
+        layout.setSpacing(20)
+        self.open_button.setObjectName("primary")
+        self.open_button.clicked.connect(self.choose_files)
+        layout.addStretch(1)
+        layout.addWidget(self.message)
+        layout.addWidget(self.open_button, 0, Qt.AlignmentFlag.AlignHCenter)
+        layout.addStretch(1)
+        page_layout.addWidget(area)
+        return page
+
     def _build_choices(self) -> QWidget:
         content = QWidget()
+        content.setObjectName("choices")
         layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 4, 0)
+        layout.setSpacing(10)
         for title, keys in CHOICE_GROUPS:
-            group = QGroupBox(title)
-            group_layout = QVBoxLayout(group)
+            group, group_layout = card(margin=12)
             group_layout.setSpacing(1)
-            group_layout.setContentsMargins(8, 4, 8, 4)
+            heading = QLabel(title)
+            heading.setObjectName("groupTitle")
+            group_layout.addWidget(heading)
             for key in keys:
-                checkbox = QCheckBox(key)
+                checkbox = Switch(key)
                 checkbox.toggled.connect(self._choice_toggled)
                 self.checkboxes[key] = checkbox
                 group_layout.addWidget(checkbox)
@@ -319,7 +365,6 @@ class MainWindow(QMainWindow):
                 reason = data.restarts_unavailable_reason
             else:
                 reason = data.series["pause_Full"].unavailable_reason
-            checkbox.setIcon(swatch(self.timeline.theme.series[key]))
             checkbox.setEnabled(reason is None)
             checkbox.setToolTip(reason or "")
 
@@ -359,6 +404,10 @@ class MainWindow(QMainWindow):
         self.report = loaded.report
         self._fill_tabs(loaded.report)
         self.export_action.setEnabled(True)
+        status = overall_status(loaded.report.findings)
+        self.status.setText(STATUS_TEXT[status])
+        self.status.setProperty("status", status)
+        self.status.style().polish(self.status)  # style sheet rules depend on the property
         self.analysis_shown.emit()
 
     @Slot(int, str)
@@ -436,11 +485,16 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _color_scheme_changed(self) -> None:
+        self._apply_theme(current_theme())
         self.timeline.set_theme(current_theme())
-        if self.timeline.data is not None:
-            self._label_choices(self.timeline.data)
         if self.report is not None:
             self._fill_tabs(self.report)
+
+    def _apply_theme(self, theme: Theme) -> None:
+        self.setStyleSheet(style_sheet(theme))
+        for key, checkbox in self.checkboxes.items():
+            checkbox.set_colors(theme.series[key], theme)
+        self.log_scale.set_colors(theme.muted_text, theme)
 
     @override
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:

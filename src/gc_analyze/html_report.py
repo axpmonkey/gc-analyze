@@ -37,7 +37,14 @@ type CleanText = Callable[[str], str]
 
 def _colors(theme: Theme) -> str:
     values = {
+        "window": theme.window,
         "surface": theme.surface,
+        "line": theme.border,
+        "soft": theme.hover,
+        "warning": theme.warning,
+        "warning-soft": theme.warning_soft,
+        "critical": theme.critical,
+        "critical-soft": theme.critical_soft,
         "text": theme.text,
         "muted": theme.muted_text,
         "heap": theme.series["heap_used"],
@@ -47,27 +54,32 @@ def _colors(theme: Theme) -> str:
     return "".join(f"--{name}:{value};" for name, value in values.items())
 
 
-LIGHT_EXTRAS = "--line:#0000001f;--warning:#8a5a00;--critical:#b3261e;"
-DARK_EXTRAS = "--line:#ffffff26;--warning:#f0b429;--critical:#ff8a80;"
 STYLE = """
-body { margin: 2rem auto; max-width: 1040px; padding: 0 1rem; background: var(--surface);
+body { margin: 2rem auto; max-width: 1040px; padding: 0 1rem; background: var(--window);
   color: var(--text); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
 h1 { font-size: 1.6rem; margin: 0; }
-h2 { font-size: 1.2rem; margin: 2rem 0 .5rem; }
+header, section { background: var(--surface); border: 1px solid var(--line);
+  border-radius: 14px; padding: 1.25rem 1.5rem; margin: 0 0 1rem; }
+h2 { font-size: 1.15rem; margin: 0 0 .6rem; }
 h3 { font-size: 1rem; margin: 0 0 .4rem; }
 a { color: inherit; }
 code { font: inherit; white-space: nowrap; }
 .muted { color: var(--muted); }
 .warning { color: var(--warning); }
 .critical { color: var(--critical); }
-.status { font-size: 1.2rem; font-weight: 600; margin: 1rem 0 .25rem; }
-.finding { border-left: 4px solid var(--line); padding: .1rem 0 .1rem .9rem; margin: 1rem 0; }
+.status { display: inline-block; font-weight: 600; margin: .9rem 0 0; padding: .3rem .9rem;
+  border-radius: 999px; background: var(--soft); }
+.status.warning { background: var(--warning-soft); }
+.status.critical { background: var(--critical-soft); }
+.finding { border: 1px solid var(--line); border-radius: 10px; padding: .8rem 1rem;
+  margin: .8rem 0; }
 .is-warning { border-color: var(--warning); }
 .is-critical { border-color: var(--critical); }
 .wide { overflow-x: auto; }
 table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
 th, td { text-align: left; vertical-align: top; padding: .3rem .9rem .3rem 0;
   border-bottom: 1px solid var(--line); overflow-wrap: anywhere; min-width: 4.5rem; }
+tbody tr:last-child > * { border-bottom: 0; }
 tbody th { font-weight: 400; color: var(--muted); width: 16rem; }
 .finding tbody th { width: 6rem; }
 svg { display: block; width: 100%; height: auto; }
@@ -82,7 +94,8 @@ svg text { font-size: 12px; fill: var(--muted); }
 .legend svg { display: inline-block; width: 18px; height: 12px; margin-right: .35rem; }
 """
 PRINT_STYLE = """
-body { margin: 0; max-width: none; font-size: 10pt; }
+body { margin: 0; padding: 0; max-width: none; font-size: 10pt; background: none; }
+header, section { border: 0; padding: 0; margin: 0 0 1.5rem; }
 tr, svg, h3 { break-inside: avoid; }
 h2, h3, .legend { break-after: avoid; }
 .wide { overflow: visible; }
@@ -94,7 +107,7 @@ def _style() -> str:
         f".{name} {{ fill: var(--{name}); stroke: var(--{name}); }}"
         for name in map(kind_class, GC_KINDS)
     )
-    light, dark = _colors(LIGHT) + LIGHT_EXTRAS, _colors(DARK) + DARK_EXTRAS
+    light, dark = _colors(LIGHT), _colors(DARK)
     return (
         f":root {{ color-scheme: light dark; {light} }}\n"
         f"@media (prefers-color-scheme: dark) {{ :root {{ {dark} }} }}\n"

@@ -54,6 +54,17 @@ class Theme:
     crosshair: str
     full_gc: str
     cycle: str
+    window: str  # behind the cards
+    border: str
+    hover: str
+    stripe: str
+    selection: str
+    handle: str
+    accent_strong: str
+    warning: str
+    warning_soft: str
+    critical: str
+    critical_soft: str
     series: dict[str, str]
 
 
@@ -66,6 +77,7 @@ def _theme(
     text: str,
     muted_text: str,
     grid: str,
+    neutrals: dict[str, str],
 ) -> Theme:
     blue, orange, aqua, yellow, magenta, _green = hues
     return Theme(
@@ -76,6 +88,7 @@ def _theme(
         crosshair=muted_text,
         full_gc=red,
         cycle=violet,
+        **neutrals,
         series={
             "heap_used": blue,
             "heap_after": aqua,
@@ -106,6 +119,19 @@ LIGHT = _theme(
     text="#191919",
     muted_text="#666666",
     grid="#191919",
+    neutrals={
+        "window": "#f4f5f7",
+        "border": "#e1e4e9",
+        "hover": "#ebeef2",
+        "stripe": "#f8f9fb",
+        "selection": "#dbe9fb",
+        "handle": "#c4c9d1",
+        "accent_strong": "#1b66bb",
+        "warning": "#8a5a00",
+        "warning_soft": "#fdf0d5",
+        "critical": "#b3261e",
+        "critical_soft": "#fbe4e2",
+    },
 )
 DARK = _theme(
     ("#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23"),
@@ -115,6 +141,19 @@ DARK = _theme(
     text="#efefef",
     muted_text="#9c9c9c",
     grid="#efefef",
+    neutrals={
+        "window": "#0f1012",
+        "border": "#303237",
+        "hover": "#26282c",
+        "stripe": "#1d1e20",
+        "selection": "#23405f",
+        "handle": "#45484f",
+        "accent_strong": "#2673c7",
+        "warning": "#f0b429",
+        "warning_soft": "#3a2e10",
+        "critical": "#ff8a80",
+        "critical_soft": "#421c1a",
+    },
 )
 
 # Pause kinds also differ by shape, so they can be told apart without color
