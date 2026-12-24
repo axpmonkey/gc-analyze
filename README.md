@@ -73,6 +73,11 @@ uv tool install "gc-analyze[gui] @ git+https://github.com/axpmonkey/gc-analyze"
 gc-analyze-gui gc.log
 ```
 
+On Windows, `gc-analyze-gui.exe` from the
+[releases page](https://github.com/axpmonkey/gc-analyze/releases) needs no installation or
+Python. It is not code-signed, so Windows SmartScreen may warn the first time: compare the file
+with the published SHA-256, then choose **More info** and **Run anyway**.
+
 Without a file name it opens empty; drop a log on it. Anything a log does not record is greyed
 out, with the reason in its tooltip.
 
