@@ -5,6 +5,14 @@ application: how long it was stopped, how full the heap was, and whether memory 
 growing. Use it to investigate application stalls, frequent Full GCs, or a JVM that seems to be
 running out of heap.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/timeline-dark.png">
+  <img src="docs/images/timeline-light.png" alt="The gc-analyze window. The timeline shows heap use rising towards the 4 GB maximum, Full GCs coming closer together and taking longer, then a JVM restart.">
+</picture>
+
+*The pictures on this page show an invented log: a slow memory leak, then back-to-back Full GCs and
+a restart.*
+
 It gives you:
 
 - **Findings**, each with its evidence, a confidence level and, where there is one, a suggested
@@ -78,6 +86,8 @@ longest pause, the share of time paused and any GC lines that were not understoo
 | **Memory** | How full did the heap and each space get? Is memory use rising? |
 | **Events** | What are the details of each pause? Click a heading to sort; double-click a pause to see it on the timeline. |
 
+![The Summary tab: a Critical status, a one-line diagnosis, and findings that each list evidence, confidence, a suggested action and references.](docs/images/summary-tab.png)
+
 ### Use the timeline
 
 - **Zoom** with the mouse wheel and **drag** to move. **Reset zoom** (Ctrl+0) shows the whole log.
@@ -120,6 +130,8 @@ Choose **Export report** (Ctrl+S). The report covers the JVM run on screen.
 | **Markdown** (`.md`) | Tickets and wikis; has every table row. |
 | **JSON** (`.json`) | Scripts and dashboards. |
 
+![The web page report: status and diagnosis at the top, then a picture of heap use and pauses over time.](docs/images/web-report.png)
+
 The ending of the file name decides the format, so check that it matches the format you chose.
 
 Read a report before you share it. The web page never shows the log's folder, but dates, JVM
@@ -150,6 +162,12 @@ to decide where to look next.
 | Full GCs run back to back and free little | **Timeline**: heap before and after each one | The heap is nearly full of objects still in use. Expect long stalls or an `OutOfMemoryError`. Raise the heap or find what holds the memory. |
 | Memory might be leaking | **Timeline**, **Memory leak** view; **Memory** tab | A heap floor that keeps rising under steady load suggests growing retention. Confirm with a class histogram or heap dump. A floor that rises and then levels off is often a cache filling. |
 | The JVM restarted | **JVM Restarts** in **Summary** | Back-to-back Full GCs just before the end suggest memory trouble. The log cannot tell a crash from a planned restart. |
+
+This is what growing retention looks like in the **Memory leak** view. The orange points are the heap
+floor: each Full GC leaves more memory in use than the one before, from 772 MB to 2.85 GB in about
+7 hours.
+
+![The Memory leak view: the heap floor after each Full GC climbs steadily along its trend line while Full GCs come closer together.](docs/images/memory-leak-view.png)
 
 Three habits prevent wrong conclusions:
 
