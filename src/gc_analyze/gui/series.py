@@ -16,7 +16,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from ..analysis import merge_intervals
-from ..models import GC_KINDS, FloorPoint, FloorTrend, GCEvent, SideRecord
+from ..models import GC_KINDS, FloorPoint, FloorTrend, GCEvent, JVMRestart, SideRecord
 from ..pipeline import AnalysisResult
 
 type FloatArray = NDArray[np.float64]
@@ -59,12 +59,24 @@ class TimelineData:
     cycle_starts: FloatArray
     cycle_ends: FloatArray
     cycles_unavailable_reason: str | None
+    restarts: list[JVMRestart]  # those inside the time shown, in step with the two arrays below
+    restart_gap_starts: FloatArray  # last log line of the earlier run
+    restart_times: FloatArray  # start of the new run
+    restarts_unavailable_reason: str | None
     pause_spans: list[tuple[float, float]]  # sorted and non-overlapping, like run_spans
     run_spans: list[tuple[float, float]]
     wall_clock: bool
     utc_offset_seconds: float
     start: float
     end: float
+
+    def restart_near(self, moment: float, tolerance_seconds: float) -> JVMRestart | None:
+        """The restart whose gap or start is within reach of ``moment``."""
+        near = np.flatnonzero(
+            (self.restart_gap_starts - tolerance_seconds <= moment)
+            & (moment <= self.restart_times + tolerance_seconds)
+        )
+        return self.restarts[int(near[0])] if near.size else None
 
     def longest_pause_near(self, moment: float, tolerance_seconds: float) -> tuple[int, int] | None:
         """(event index, pauses in reach): the longest pause around ``moment``.
@@ -254,6 +266,26 @@ def cycle_spans(records: list[SideRecord], *, wall_clock: bool) -> list[tuple[fl
     return merge_intervals(spans)
 
 
+def _restarts_shown(
+    result: AnalysisResult, shown_runs: set[int]
+) -> tuple[list[tuple[JVMRestart, float, float]], str | None]:
+    """(restart, gap start, new start) for restarts between shown runs, or why there are none."""
+    if not result.restarts:
+        return [], "No JVM restart in this log"
+    placed = [
+        (restart, restart.last_seen_at.timestamp(), restart.started_at.timestamp())
+        for restart in result.restarts
+        if restart.last_seen_at is not None
+        and restart.started_at is not None
+        and {restart.previous_run, restart.run} <= shown_runs
+    ]
+    if placed:
+        return placed, None
+    if not all(restart.wall_clock for restart in result.restarts):
+        return [], "This log has no dates, so its JVM runs cannot share one time line"
+    return [], 'Set "JVM run" to "All runs" to see the restarts'
+
+
 def build_timeline_data(result: AnalysisResult) -> TimelineData:
     """Every series for the analyzed pauses of ``result``."""
     events = sorted(result.events, key=lambda event: event.pause_start)
@@ -348,6 +380,7 @@ def build_timeline_data(result: AnalysisResult) -> TimelineData:
     add("paused_share", "% of time paused", "share", (slice_starts, share), style="bars")
 
     cycles = cycle_spans(result.side_records, wall_clock=wall_clock)
+    restarts, restarts_missing = _restarts_shown(result, {event.segment for event in events})
     offset = events[0].timestamp.utcoffset() if events else None
     return TimelineData(
         series=series,
@@ -358,6 +391,10 @@ def build_timeline_data(result: AnalysisResult) -> TimelineData:
         cycle_starts=_array([start for start, _ in cycles]),
         cycle_ends=_array([end for _, end in cycles]),
         cycles_unavailable_reason=None if cycles else "This log records no concurrent cycles",
+        restarts=[restart for restart, _, _ in restarts],
+        restart_gap_starts=_array([gap_start for _, gap_start, _ in restarts]),
+        restart_times=_array([started for _, _, started in restarts]),
+        restarts_unavailable_reason=restarts_missing,
         pause_spans=pause_spans,
         run_spans=run_spans,
         wall_clock=wall_clock,

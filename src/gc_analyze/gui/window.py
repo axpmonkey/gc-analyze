@@ -49,6 +49,7 @@ from .choices import (
     LIGHT,
     OVERVIEW,
     PRESETS,
+    RESTART_KEY,
     Theme,
 )
 from .pages import CausesPage, EventsPage, MemoryPage, PausesPage, SummaryPage
@@ -238,6 +239,7 @@ class MainWindow(QMainWindow):
         layout.addStretch(1)
         self.checkboxes[FULL_GC_KEY].setText("Full GC lines")
         self.checkboxes[CYCLES_KEY].setText("Concurrent cycles")
+        self.checkboxes[RESTART_KEY].setText("JVM restarts")
         area = QScrollArea()
         area.setWidget(content)
         area.setWidgetResizable(True)
@@ -304,6 +306,8 @@ class MainWindow(QMainWindow):
                 reason = series.unavailable_reason
             elif key == CYCLES_KEY:
                 reason = data.cycles_unavailable_reason
+            elif key == RESTART_KEY:
+                reason = data.restarts_unavailable_reason
             else:
                 reason = data.series["pause_Full"].unavailable_reason
             checkbox.setIcon(swatch(self.timeline.theme.series[key]))
@@ -446,6 +450,8 @@ def describe_analysis(result: AnalysisResult, data: TimelineData) -> str:
     ]
     if summary.overhead_measured:
         parts.append(f"paused {summary.gc_overhead_pct:.2f}% of the time")
+    if count := len(result.restarts):
+        parts.append(f"{count:,} JVM restart{'s' if count > 1 else ''}")
     missed = result.coverage.candidate_lines - result.coverage.parsed_candidate_lines
     if missed:
         parts.append(f"{missed:,} GC line{'s' if missed > 1 else ''} not understood")

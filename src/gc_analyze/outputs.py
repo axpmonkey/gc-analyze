@@ -17,7 +17,7 @@ from . import __version__
 from .coverage import UNPARSED_WARNING_THRESHOLD_PCT
 from .findings import Status, build_diagnosis, build_findings, overall_status
 from .markdown import render_brief_markdown, render_markdown
-from .models import CandidateCoverage, FileCoverage, Finding, GCSummary, SegmentInfo
+from .models import CandidateCoverage, FileCoverage, Finding, GCSummary, JVMRestart, SegmentInfo
 from .pipeline import AnalysisResult
 from .report import ReportContext, Section, build_sections
 
@@ -46,6 +46,7 @@ class ReportDocument(BaseModel):
     comparison_label: str
     comparison: GCSummary | None
     segments: list[SegmentInfo]
+    restarts: list[JVMRestart]
     coverage: CandidateCoverage
     file_coverages: list[FileCoverage]
 
@@ -100,6 +101,7 @@ class AnalysisReport:
             comparison_label=result.comparison_label,
             comparison=result.comparison,
             segments=result.segments,
+            restarts=result.restarts,
             coverage=result.coverage,
             file_coverages=result.file_coverages,
         )
@@ -125,6 +127,7 @@ def build_report(result: AnalysisResult) -> AnalysisReport:
         coverage=result.coverage,
         file_coverages=result.file_coverages,
         segments=result.segments,
+        restarts=result.restarts,
         segment_label=result.segment_label,
         window_label=result.window_label,
         comparison=result.comparison,

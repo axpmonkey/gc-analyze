@@ -24,11 +24,13 @@ from .models import (
     GCSummary,
     JVMEnvironment,
     JVMHeapConfig,
+    JVMRestart,
     SegmentInfo,
     SideRecord,
 )
 from .parsers import CMS_CONCURRENT_LABEL, detect_gc_type_and_create_parser, log_line_times
 from .reader import LineWindow, open_log, read_lines_at
+from .restarts import find_restarts, overlap_note
 from .scan import FileScan
 from .segments import (
     LoadedFile,
@@ -69,6 +71,8 @@ class AnalysisResult:
     file_coverages: list[FileCoverage] = field(default_factory=list[FileCoverage])
     # Concurrent work, safepoints and pause-goal misses in the analyzed window
     side_records: list[SideRecord] = field(default_factory=list[SideRecord])
+    # Between all runs in the input, whichever run is analyzed
+    restarts: list[JVMRestart] = field(default_factory=list[JVMRestart])
 
 
 def load_file(path: Path, jvm_start: datetime | None, label: str | None) -> LoadedFile:
@@ -475,6 +479,12 @@ def run_analysis(
         )
         for f in files
     ]
+    restarts, overlapping_runs = find_restarts(
+        events_by_run, ranges_by_run, observed, max_heap_by_run, is_g1="G1" in gc_type
+    )
+    summary = summarize(events, selected_runs, start_dt, end_dt)
+    if overlapping_runs:
+        summary.data_notes.append(overlap_note(overlapping_runs))
     return AnalysisResult(
         files=files,
         gc_type=gc_type,
@@ -483,10 +493,11 @@ def run_analysis(
         segments=segments,
         events=sorted(events, key=lambda e: e.timestamp),
         segment_label=segment_label,
-        summary=summarize(events, selected_runs, start_dt, end_dt),
+        summary=summary,
         window_label=window_label,
         comparison=comparison,
         comparison_label=comparison_label,
         file_coverages=file_coverages,
         side_records=side_records_of(selected_runs, start_dt, end_dt),
+        restarts=restarts,
     )

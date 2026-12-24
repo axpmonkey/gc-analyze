@@ -38,11 +38,13 @@ from .models import (
     GCEvent,
     GCSummary,
     JVMHeapConfig,
+    JVMRestart,
     PauseClustering,
     PauseMoment,
     PauseShareWindow,
     SegmentInfo,
 )
+from .restarts import build_restart_table, summarize_restarts
 
 GC_ANALYZE_THEME = Theme(
     {
@@ -90,6 +92,7 @@ class ReportContext:
     coverage: CandidateCoverage
     file_coverages: list[FileCoverage] = field(default_factory=list[FileCoverage])
     segments: list[SegmentInfo] = field(default_factory=list[SegmentInfo])
+    restarts: list[JVMRestart] = field(default_factory=list[JVMRestart])
     segment_label: str = "single JVM run"
     window_label: str | None = None  # set when --start/--end narrowed the analysis
     comparison: GCSummary | None = None  # same window 24 h earlier
@@ -1235,6 +1238,8 @@ def build_summary_rows(ctx: ReportContext) -> list[tuple[str, str]]:
         if kind in summary.counts_by_kind
     )
     rows.append(("Pauses", f"{summary.total_event_count} ({kinds})"))
+    if ctx.restarts:
+        rows.append(("JVM restarts", summarize_restarts(ctx.restarts)))
     rows.append(
         (
             "Time in GC pauses",
@@ -1444,6 +1449,14 @@ def build_sections(ctx: ReportContext) -> list[Section]:
                 "segments",
                 f"JVM Runs Found (analyzing {ctx.segment_label})",
                 build_segment_table(ctx.segments),
+            )
+        )
+    if ctx.restarts:
+        out.append(
+            _table(
+                "restarts",
+                "JVM Restarts (the log does not say why a JVM ended)",
+                build_restart_table(ctx.restarts),
             )
         )
     if ctx.events:

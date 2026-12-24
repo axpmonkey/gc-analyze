@@ -788,6 +788,30 @@ class SegmentInfo(BaseModel):
     max_heap_kb: int | None = None
 
 
+class JVMRestart(BaseModel):
+    """One JVM run following another, and the state the earlier run's log ends in.
+
+    ``gap_seconds`` is time without log lines, not downtime: an idle JVM logs nothing.
+    """
+
+    previous_run: int
+    run: int
+    wall_clock: bool  # False: no dates, so the times and the gap are unknown
+    last_seen_at: datetime | None = None  # last log line of the earlier run
+    started_at: datetime | None = None  # JVM start of the new run, else its first log line
+    gap_seconds: float | None = None
+    previous_run_uptime_seconds: float | None = None  # at its last log line
+    # After the earlier run's last collection that logged them
+    heap_after_kb: int | None = None
+    heap_after_pct: float | None = None  # of that run's max heap
+    old_after_kb: int | None = None
+    old_after_pct: float | None = None
+    old_pct_basis: str = ""
+    trailing_heap_full_gcs: int = 0  # back-to-back heap-pressure Full GCs at the very end
+    last_pause: str = ""
+    unfinished_record: str | None = None  # the collection the earlier log stops in
+
+
 class PauseMoment(BaseModel):
     """When a pause was logged, with what is needed to show it (date or uptime)."""
 

@@ -8,6 +8,7 @@ from ..models import GC_KINDS
 
 CYCLES_KEY = "marker_cycles"
 FULL_GC_KEY = "marker_full_gc"
+RESTART_KEY = "marker_restart"
 PAUSE_KEYS: tuple[str, ...] = tuple(f"pause_{kind}" for kind in GC_KINDS)
 SPACE_KEYS: tuple[str, ...] = ("young", "eden", "survivor", "old", "humongous", "metaspace")
 HEAP_KEYS: tuple[str, ...] = (
@@ -24,16 +25,20 @@ CHOICE_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Pauses", PAUSE_KEYS),
     ("Time paused", SHARE_KEYS),
     ("GC cycles", MARKER_KEYS),
+    ("JVM", (RESTART_KEY,)),
 )
 ALL_KEYS: frozenset[str] = frozenset(key for _, keys in CHOICE_GROUPS for key in keys)
 
 OVERVIEW = "Overview"
 PRESETS: dict[str, frozenset[str]] = {
-    OVERVIEW: frozenset({"heap_used", "heap_max", FULL_GC_KEY, *PAUSE_KEYS}),
+    OVERVIEW: frozenset({"heap_used", "heap_max", FULL_GC_KEY, RESTART_KEY, *PAUSE_KEYS}),
     "Memory leak": frozenset(
-        {"heap_after", "heap_max", "floor", "floor_trend", "old", "metaspace", FULL_GC_KEY}
+        {
+            *("heap_after", "heap_max", "floor", "floor_trend", "old", "metaspace"),
+            *(FULL_GC_KEY, RESTART_KEY),
+        }
     ),
-    "Long pauses": frozenset({*PAUSE_KEYS, "paused_share", FULL_GC_KEY, CYCLES_KEY}),
+    "Long pauses": frozenset({*PAUSE_KEYS, "paused_share", FULL_GC_KEY, CYCLES_KEY, RESTART_KEY}),
     "Everything": ALL_KEYS,
 }
 
@@ -88,6 +93,7 @@ def _theme(
             "paused_share": blue,
             FULL_GC_KEY: red,
             CYCLES_KEY: violet,
+            RESTART_KEY: text,
         },
     )
 

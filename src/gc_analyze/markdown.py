@@ -19,6 +19,7 @@ BRIEF_SECTION_IDS: tuple[str, ...] = (
     "notes",
     "coverage",
     "segments",
+    "restarts",
     "full_gc_causes",
     "top_pauses",
     "floor",

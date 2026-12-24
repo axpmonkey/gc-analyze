@@ -61,7 +61,8 @@ uv run gc-analyze analyze /path/to/gc.log
 ## Desktop window
 
 The optional desktop window draws a log on a zoomable timeline: heap and max heap, each heap
-space, every pause by kind, the share of time paused, Full GCs and concurrent cycles. Each can
+space, every pause by kind, the share of time paused, Full GCs, concurrent cycles and JVM
+restarts (set **JVM run** to **All runs**). Each can
 be switched on or off, and logs never leave your machine.
 
 Further tabs hold the findings and full report (with Markdown and JSON export), pause lengths
@@ -269,6 +270,20 @@ gc-analyze analyze gc.log --segment all
 With `--segment all`, rates use the combined time of all runs, heap limits are shown for each
 run, and the retention trend uses the latest run. Runs logged with uptime only cannot be placed
 on one time line, so the timeline and the worst-period figures are left out for them.
+
+**JVM Restarts** lists each step from one run to the next: when the new JVM started, the gap in
+the log, how long the earlier run had been up, its heap and old generation after its last GC, and
+whether its log ends in back-to-back Full GCs or in the middle of a collection. Restarts are
+information only and do not change the status or exit code. What a GC log cannot show:
+
+- **Why the JVM ended.** A crash, a kill and a planned restart look the same.
+- **Exact downtime.** The gap runs from the earlier run's last log line to the new JVM's start,
+  and an idle JVM logs nothing. Without uptime in the log, the new run's first line stands in for
+  its start.
+- **Runs without a pause.** A JVM that ended before its first GC pause is not counted.
+
+Pass the logs from before and after a restart together when each run writes its own file. Runs that
+overlap in time, such as logs from two servers, are reported as separate JVMs, not a restart.
 
 ### Investigate a time window
 

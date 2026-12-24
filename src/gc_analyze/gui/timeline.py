@@ -19,7 +19,8 @@ from PySide6.QtWidgets import QSplitter, QStyleOptionGraphicsItem, QVBoxLayout, 
 
 from ..analysis import format_duration, format_size_kb, format_time, window_name
 from ..models import GCEvent
-from .choices import CYCLES_KEY, FULL_GC_KEY, PAUSE_SYMBOLS, Theme
+from ..restarts import describe_restart
+from .choices import CYCLES_KEY, FULL_GC_KEY, PAUSE_SYMBOLS, RESTART_KEY, Theme
 from .series import FloatArray, Panel, PlotSeries, TimelineData, paused_share
 
 PANEL_TITLES: dict[Panel, str] = {
@@ -189,6 +190,9 @@ class Timeline(QWidget):
                 self.items[series.key] = [self._add_series(series)]
         self._add_marks(FULL_GC_KEY, data.full_gc_times, data.full_gc_times, 150)
         self._add_marks(CYCLES_KEY, data.cycle_starts, data.cycle_ends, 55)
+        # The gap without log lines is shaded; the solid line is the start of the new run
+        self._add_marks(RESTART_KEY, data.restart_gap_starts, data.restart_times, 45)
+        self._add_marks(RESTART_KEY, data.restart_times, data.restart_times, 220)
         self._apply_visibility()
         self.set_log_pauses(self._log_pauses)
         self.reset_zoom()
@@ -289,7 +293,7 @@ class Timeline(QWidget):
             mark = TimeMarks(starts, ends, color)
             plot.addItem(mark, ignoreBounds=True)
             marks.append(mark)
-        self.items[key] = marks
+        self.items.setdefault(key, []).extend(marks)
 
     # ---------------------------------------------------------------- what is shown
 
@@ -449,9 +453,13 @@ class Timeline(QWidget):
             self.pause_described.emit(self.describe(moment, pixel * HOVER_REACH_PIXELS))
 
     def describe(self, moment: float, tolerance_seconds: float) -> str:
-        """One line about the longest pause near ``moment``; empty when there is none."""
+        """One line about the restart or the longest pause near ``moment``, if any."""
         if self.data is None:
             return ""
+        if RESTART_KEY in self._shown and (
+            restart := self.data.restart_near(moment, tolerance_seconds)
+        ):
+            return describe_restart(restart)
         found = self.data.longest_pause_near(moment, tolerance_seconds)
         if found is None:
             return ""
