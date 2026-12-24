@@ -479,3 +479,12 @@ The runs also cover:
 
 JDKs 9, 10, 12 to 16, 18 to 20, and 22 to 24 use the same unified logging and are supported,
 but their logs were not part of these tests.
+
+## License
+
+gc-analyze is under the [MIT license](LICENSE): you may use, change and share it, including
+commercially, as long as the copyright notice stays with it.
+
+The Windows program also contains Python, Qt for Python (LGPL v3) and other open-source packages,
+each under its own license. Their license texts are in `THIRD-PARTY-LICENSES.txt`, published
+beside the program. If you pass the program on, pass that file and `LICENSE.txt` on with it.
