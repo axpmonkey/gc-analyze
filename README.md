@@ -152,11 +152,11 @@ format, even in the web page without file names.
 
 ### What only the terminal can do
 
-The window always uses the `server` pause limits and the default thresholds. Use
+The window starts with the `server` limits. Select a **Workload** to reanalyze the whole selected run. Use
 [the terminal](#run-from-a-terminal-with-uv) to:
 
 - analyze a time window given as exact times (`--start`, `--end`)
-- use the limits for batch work (`--workload batch`) or your own heap limits
+- set your own pause, overhead or heap limits
 - supply a maximum heap or JVM start time that the log does not record
 - export every pause as JSON Lines, or run the analysis from a script or monitoring check
 
@@ -295,8 +295,8 @@ concurrent cycles could finish:
 
 - **Status:** CRITICAL - ACTION REQUIRED
 - **Pauses:** 142 (54 Young, 6 Full, 43 Initial Mark, 39 Remark)
-- **Time in GC pauses:** 0.848s. Pause share of the observed pause span 14.32% (over the 10% warning limit)
-- **Longest pause:** 0.026s (Full, Allocation Failure) at 2026-11-18T10:54:04.537+00:00
+- **Time in GC pauses:** 848 ms. Pause share of the observed pause span 14.32% (too short to assess sustained overhead)
+- **Longest pause:** 26 ms (Full, Allocation Failure) at 2026-11-18T10:54:04.537+00:00
 - **Full GCs:** 6 (4 Allocation Failure, 2 System.gc())
 
 ## Findings
@@ -524,17 +524,33 @@ gc-analyze analyze gc.log --max-heap 4g
 
 ### Change the limits
 
-The default `server` workload uses pause limits for applications that serve requests. Use
-`batch` where longer pauses are acceptable:
+Choose the profile that fits your latency goals. The existing `server` and `batch` limits
+are unchanged. Each cell gives the warning and critical levels respectively.
+
+| Workload | Single pause or non-GC stop ≥ | P99 GC pause > | GC pause share > |
+|---|---|---|---|
+| `server` (default) | 5 s / 30 s | 1 s / 5 s | 10% / 20% |
+| `low-latency` | 200 ms / 1 s | 50 ms / 200 ms | 5% / 10% |
+| `web` | 1 s / 5 s | 200 ms / 1 s | 10% / 20% |
+| `batch` | 60 s / 300 s | 5 s / 10 s | 10% / 20% |
+| `batch-sensitive` | 60 s / 120 s | 5 s / 15 s | 15% / 30% |
+
+For example, use the web profile and warn about an individual pause at 750 ms.
 
 ```sh
-gc-analyze analyze gc.log --workload batch
+gc-analyze analyze gc.log --workload web --pause-warning-ms 750
 ```
 
-| Pause measure | `server` warning / critical | `batch` warning / critical |
-|---|---|---|
-| Any single GC pause or other safepoint stop | ≥ 5 s / ≥ 30 s | ≥ 60 s / ≥ 300 s |
-| P99 GC pause | > 1 s / > 5 s | > 5 s / > 10 s |
+Overrides must be positive and the warning must be lower than the critical limit.
+The summary shows the effective policy. The pause impact table groups full events by
+duration. A pause exactly on a boundary goes in the longer band. The peak count uses
+a rolling minute within each JVM run.
+
+The analyzer reports elapsed pause share even for short observations when measurable.
+Sustained overhead alerts require at least 60 seconds per observed run and coverage of
+the requested interval. Individual long pauses and collector failures are still checked.
+Observation confidence describes the available sample. Finding confidence describes the
+evidence for one diagnosis. Review missing records and startup activity before tuning.
 
 A P99 warning needs at least 100 pauses. Each kind of pause with at least 100 samples is also
 checked on its own, so many short pauses cannot hide a slower kind.
@@ -576,7 +592,10 @@ Run `gc-analyze analyze --help` for the same list.
 | `--segment` RUN | JVM run to analyze: `latest`, `all`, or a run number | `latest` |
 | `--jvm-start` TIME | JVM start time, for logs with uptime only | |
 | `--max-heap` SIZE | Maximum heap when the log does not record it, such as `4g` | from the log |
-| `--workload` NAME | Pause limits: `server` or `batch` | `server` |
+| `--workload` NAME | Workload profile from the table above | `server` |
+| `--pause-warning-ms`, `--pause-critical-ms` | Single stop limits in milliseconds | Profile |
+| `--p99-warning-ms`, `--p99-critical-ms` | P99 limits in milliseconds | Profile |
+| `--overhead-warning`, `--overhead-critical` | GC pause share limits in percent | Profile |
 | `--heap-warning` PERCENT | Occupancy right after a Full GC (or comparable collection) that warns | `80` |
 | `--heap-critical` PERCENT | Occupancy right after a Full GC (or comparable collection) that is critical | `95` |
 | `--full-gc-streak` COUNT | Heap-pressure Full GCs within 5 minutes that make a streak finding | `3` |
@@ -616,6 +635,19 @@ the JDK in the log: a Java 8 log gets Java 8 documentation and only flags that J
   heap, are counted under **Data limits** and left out of heap figures. Their pause times still
   count.
 
+### Measurement limits
+
+- The sum of full event durations (`overall_pauses.total`) preserves the logged durations.
+  Elapsed pause time (`total_gc_time_sec`) clips pauses to the selected window and counts
+  overlapping intervals once per run. Rounded timestamps can make successive pauses overlap.
+- Sizes use binary units. JSON field names ending in `_kb` and `_mb` still represent KiB and MiB.
+  Allocation estimates use changes in occupancy between pauses per second outside GC.
+  The period table compares allocation, mean heap freed per collection and old occupancy
+  within a single run. Check that the allocation basis matches before comparing rates.
+- G1 old and humongous region counts include unused space. Growth in region footprint
+  cannot measure exact promoted bytes. Near-full survivors can also accompany normal aging.
+  Check the age distribution and tenuring threshold before changing survivor sizes.
+
 ### Interpret the retention assessment
 
 The retention trend compares like with like within one JVM run: memory in use after Full GCs,
@@ -627,7 +659,19 @@ first 10 minutes of uptime are left out.
   used. A G1 mixed sequence cut off by the end of the log is marked unconfirmed.
 - Heap after a young collection is only an upper bound on the memory in use, so it never
   establishes a trend on its own.
-- With G1 region counts, the samples measure the space taken by occupied regions.
+- G1 retention uses post-collection heap occupancy. Separate region metrics describe footprint.
+
+A growth verdict requires at least five comparable samples, a material increase and a trend
+test. With eight or more samples, the analyzer compares the earlier and later slopes to flag
+a plateau, slowing growth or acceleration. These patterns are heuristics. A plateau can be
+consistent with cache warmup. Check the workload and compare heap histograms under similar load.
+
+With at least ten samples, a lag-one correlation check on detrended residuals screens for
+dependence. If its absolute value exceeds 1.96 divided by the square root of the sample count,
+the report withholds the p-value, slope interval and extrapolation. A descriptive rise or
+decline then requires five consecutive groups with medians moving in the same direction.
+The report also withholds forecasts for incomplete inputs, partial windows and changes
+in growth rate. Already observed saturation can still be reported.
 
 A sustained rise or a sudden step is evidence to compare with load, deployments, caches, and
 retained objects. High occupancy after Full GCs can show heap pressure even when there are too

@@ -10,7 +10,7 @@ from ..outputs import AnalysisReport
 from ..report import Section, finding_lines
 
 # Which tab shows which report section; anything not named here is on the Summary tab
-PAUSE_SECTIONS: tuple[str, ...] = ("pauses", "violations", "top_pauses")
+PAUSE_SECTIONS: tuple[str, ...] = ("pauses", "impact", "violations", "top_pauses")
 CAUSE_SECTIONS: tuple[str, ...] = ("full_gc_causes", "causes")
 MEMORY_SECTIONS: tuple[str, ...] = (
     *("heap", "leak", "floor", "old_gen", "metaspace"),

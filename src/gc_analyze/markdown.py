@@ -57,6 +57,7 @@ BRIEF_SHRINK_STEPS: tuple[BriefDetail, ...] = (
     BriefDetail(4, 3, True),
     BriefDetail(4, 3, False),
     BriefDetail(4, 3, False, data_notes=False),
+    BriefDetail(3, 3, False, timeline_rows=2, data_notes=False),
     BriefDetail(0, 3, False),
     BriefDetail(0, 3, False, timeline_rows=3),
     BriefDetail(0, 3, False, timeline_rows=3, info_findings=False),

@@ -24,8 +24,8 @@ from .choices import CYCLES_KEY, FULL_GC_KEY, PAUSE_SYMBOLS, RESTART_KEY, Theme
 from .series import FloatArray, Panel, PlotSeries, TimelineData, paused_share
 
 PANEL_TITLES: dict[Panel, str] = {
-    "heap": "Heap (GB)",
-    "spaces": "Spaces (GB)",
+    "heap": "Heap (GiB)",
+    "spaces": "Spaces (GiB)",
     "pauses": "Pause (s)",
     "share": "% paused",
 }

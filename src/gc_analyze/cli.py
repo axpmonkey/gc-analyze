@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import cProfile
+import math
 import pstats
 import sys
 from collections.abc import Generator
@@ -183,13 +184,29 @@ def analyze(
         str,
         typer.Option(
             "--workload",
-            help=(
-                "Pause limits to judge by: server (request-serving; any pause >= 5 s warns, "
-                ">= 30 s is critical, P99 > 1 s warns) or batch (throughput first; P99 > 5 s "
-                "warns, a single pause only from 60 s)"
-            ),
+            help="Pause policy (server, batch, low-latency, web or batch-sensitive)",
         ),
     ] = "server",
+    p99_warning: Annotated[
+        float | None, typer.Option("--p99-warning-ms", help="P99 warning in milliseconds")
+    ] = None,
+    p99_critical: Annotated[
+        float | None, typer.Option("--p99-critical-ms", help="P99 critical in milliseconds")
+    ] = None,
+    pause_warning: Annotated[
+        float | None,
+        typer.Option("--pause-warning-ms", help="Single pause warning in milliseconds"),
+    ] = None,
+    pause_critical: Annotated[
+        float | None,
+        typer.Option("--pause-critical-ms", help="Single pause critical in milliseconds"),
+    ] = None,
+    overhead_warning: Annotated[
+        float | None, typer.Option("--overhead-warning", max=100, help="Pause share warning (%)")
+    ] = None,
+    overhead_critical: Annotated[
+        float | None, typer.Option("--overhead-critical", max=100, help="Pause share critical (%)")
+    ] = None,
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Show parsing details")] = False,
     profile: Annotated[bool, typer.Option("--profile", help="Show profiling statistics")] = False,
     profile_output: Annotated[
@@ -210,14 +227,42 @@ def analyze(
     try:
         jvm_start_dt = parse_time_option(jvm_start, "--jvm-start", None)
         max_heap_bytes = parse_size_argument(max_heap) if max_heap else None
-        thresholds = DiagnosticThresholds.for_workload(workload).model_copy(
+        policy = DiagnosticThresholds.for_workload(workload)
+        overrides: dict[str, float] = {}
+        for field, warning, critical, scale in (
+            ("pause_{}_seconds", p99_warning, p99_critical, 1000),
+            ("longest_pause_{}_seconds", pause_warning, pause_critical, 1000),
+            ("gc_overhead_{}_percentage", overhead_warning, overhead_critical, 1),
+        ):
+            for key, value in (("warning", warning), ("critical", critical)):
+                if value is not None:
+                    if not math.isfinite(value) or value <= 0:
+                        raise ValueError("Pause and overhead limits must be finite and positive")
+                    overrides[field.format(key)] = value / scale
+        thresholds = policy.model_copy(
             update={
+                **overrides,
                 "heap_warning_percentage": heap_warning,
                 "heap_critical_percentage": heap_critical,
                 "min_rate_window_hours": min_rate_window / 60,
                 "full_gc_streak_count": full_gc_streak,
             }
         )
+        for name, lower, upper in (
+            ("P99", thresholds.pause_warning_seconds, thresholds.pause_critical_seconds),
+            (
+                "Single pause",
+                thresholds.longest_pause_warning_seconds,
+                thresholds.longest_pause_critical_seconds,
+            ),
+            (
+                "Overhead",
+                thresholds.gc_overhead_warning_percentage,
+                thresholds.gc_overhead_critical_percentage,
+            ),
+        ):
+            if lower >= upper:
+                raise ValueError(f"{name} warning limit must be below the critical limit")
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
 

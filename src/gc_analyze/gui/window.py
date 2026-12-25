@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (
 from ..analysis import format_duration
 from ..atomic import write_text_atomic
 from ..findings import overall_status
-from ..models import GCEvent
+from ..models import DiagnosticThresholds, GCEvent
 from ..outputs import AnalysisReport, build_report
 from ..pipeline import AnalysisResult, run_analysis
 from .choices import (
@@ -121,13 +121,19 @@ class AnalysisTask(QRunnable):
     """Read and analyze logs off the window's thread."""
 
     def __init__(
-        self, request: int, paths: list[Path], segment: str, time_range: TimeRange | None = None
+        self,
+        request: int,
+        paths: list[Path],
+        segment: str,
+        time_range: TimeRange | None = None,
+        workload: str = "server",
     ) -> None:
         super().__init__()
         self.setAutoDelete(False)  # the window holds it until its result has been delivered
         self.signals = AnalysisSignals()
         self._request, self._paths, self._segment = request, paths, segment
         self._time_range = time_range
+        self._workload = workload
 
     @override
     def run(self) -> None:
@@ -135,7 +141,13 @@ class AnalysisTask(QRunnable):
             start = end = None
             if self._time_range is not None:
                 start, end = (moment.isoformat() for moment in self._time_range.times())
-            result = run_analysis(self._paths, segment=self._segment, start=start, end=end)
+            result = run_analysis(
+                self._paths,
+                segment=self._segment,
+                start=start,
+                end=end,
+                thresholds=DiagnosticThresholds.for_workload(self._workload),
+            )
             if not result.events:
                 raise ValueError("No GC pauses in this range")
             loaded = LoadedAnalysis(build_report(result), build_timeline_data(result))
@@ -173,6 +185,8 @@ class MainWindow(QMainWindow):
         self.settings = settings or QSettings("gc-analyze", "gc-analyze")
         self.timeline = Timeline(current_theme())
         self.checkboxes: dict[str, Switch] = {}
+        self.workload_choice = ChoiceBox()
+        self.workload_choice.addItems(["server", "web", "low-latency", "batch", "batch-sensitive"])
         self.run_choice = ChoiceBox()
         self.preset_choice = ChoiceBox()
         self.log_scale = Switch("Log scale")
@@ -226,6 +240,9 @@ class MainWindow(QMainWindow):
         self.export_action.triggered.connect(self.choose_export)
         toolbar.addAction(self.export_action)
         toolbar.addSeparator()
+        toolbar.addWidget(QLabel(" Workload "))
+        toolbar.addWidget(self.workload_choice)
+        self.workload_choice.activated.connect(self._workload_chosen)
         toolbar.addWidget(QLabel(" JVM run "))
         toolbar.addWidget(self.run_choice)
         self.run_choice.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
@@ -433,7 +450,9 @@ class MainWindow(QMainWindow):
         self._requested_range = time_range
         if time_range is None:
             self._whole_log = None
-        task = AnalysisTask(self._request, paths, segment, time_range)
+        task = AnalysisTask(
+            self._request, paths, segment, time_range, self.workload_choice.currentText()
+        )
         task.signals.finished.connect(self._show_analysis)
         task.signals.failed.connect(self._show_failure)
         self._tasks[self._request] = task
@@ -582,6 +601,12 @@ class MainWindow(QMainWindow):
         self.run_choice.setEnabled(self.run_choice.count() > 1)
 
     @Slot()
+    def _workload_chosen(self) -> None:
+        # Rebuild the whole run so leaving a zoomed range cannot restore stale limits.
+        if self._paths:
+            self.open_logs(self._paths, segment=str(self.run_choice.currentData() or "latest"))
+
+    @Slot()
     def _run_chosen(self) -> None:
         self.open_logs(self._paths, segment=str(self.run_choice.currentData()))
 
@@ -623,6 +648,8 @@ def describe_analysis(result: AnalysisResult, data: TimelineData) -> str:
     ]
     if summary.overhead_measured:
         parts.append(f"paused {summary.gc_overhead_pct:.2f}% of the time")
+        if not summary.overhead_assessed:
+            parts.append("limited observation")
     if count := len(result.restarts):
         parts.append(f"{count:,} JVM restart{'s' if count > 1 else ''}")
     missed = result.coverage.candidate_lines - result.coverage.parsed_candidate_lines

@@ -152,7 +152,7 @@ def _heap_panel(
         max(e.heap_before_kb, e.heap_after_kb) for events in sized.values() for e in events
     )
     top_kb = max([peak_kb, *limits.values()])
-    unit_kb, unit = (KB_PER_GB, "Heap (GB)") if top_kb >= KB_PER_GB else (KB_PER_MB, "Heap (MB)")
+    unit_kb, unit = (KB_PER_GB, "Heap (GiB)") if top_kb >= KB_PER_GB else (KB_PER_MB, "Heap (MiB)")
     scale = Scale(*span, max(top_kb / unit_kb * 1.05, 1e-6), HEAP_TOP, HEAP_BOTTOM)
     parts = _grid(scale, unit)
     for events in sized.values():

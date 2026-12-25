@@ -22,6 +22,7 @@ from .analysis import (
     describe_floor_step,
     format_duration,
     format_mb_per_hour,
+    format_short_pause,
     format_size_kb,
     format_time,
     is_heap_pressure_full_gc,
@@ -75,9 +76,9 @@ def _size(kb: float) -> str:
 
 
 def format_pause(seconds: float) -> str:
-    """'0.020 s', '1.50 s', '60.0 s': enough digits that a short pause is not shown as 0.0."""
+    """'20 ms', '1.50 s', '60.0 s': enough digits that a short pause is not shown as 0.0."""
     if seconds < 1:
-        return f"{seconds:.3f} s"
+        return format_short_pause(seconds)
     if seconds < 10:
         return f"{seconds:.2f} s"
     return f"{seconds:.1f} s"
@@ -544,8 +545,8 @@ def build_findings(
             action = "See Top 10 Longest Pauses for the kind and cause of each"
         if taken:
             action = (
-                "A pause this long outlasts typical proxy and health-check timeouts: requests "
-                f"in flight fail and the node can be taken out of rotation. {action}"
+                "Compare pause times with request latency, proxy timeouts and failed "
+                f"health checks during this interval. {action}"
             )
         if (is_parallel or "Serial" in gc_type) and not exhausted:
             pause_advice.append(advice_for("selecting_collector", major))
@@ -613,7 +614,7 @@ def build_findings(
 
     if taken := warnings.claim("gc_overhead"):
         rate = (
-            f" (allocation rate {summary.allocation_rate_mb_sec:.0f} MB/s)"
+            f" (allocation rate {summary.allocation_rate_mb_sec:.0f} MiB/s)"
             if summary.allocation_rate_mb_sec and summary.allocation_rate_mb_sec >= 1
             else ""
         )
@@ -679,15 +680,18 @@ def build_findings(
         findings.append(
             Finding(
                 severity="info" if exhausted else "warning",
-                title="Young collections are overflowing the survivor space",
+                title="Possible premature promotion with near-full survivor space",
                 when=f"{overflow.first_when} to {overflow.last_when}",
                 evidence=[
                     *[w.text for w in taken],
-                    f"The survivor space was {survivor}, and at least 99% full after each of them",
+                    f"The survivor space was {survivor}, and at least "
+                    f"{summary.thresholds.survivor_full_percentage:g}% full after each of them",
                 ],
                 confidence="medium",
                 action=(SECONDARY_NOTE if exhausted else "")
                 + (
+                    "Normal age-based promotion can produce the same pattern. Check object age "
+                    "histograms and tenuring thresholds before changing survivor sizing. "
                     f"{survivor_advice.text}. If the live-set findings show the "
                     "application keeping everything it allocates, a larger survivor space only "
                     "delays the old generation filling"
@@ -793,7 +797,8 @@ def build_findings(
         findings.append(
             Finding(
                 severity="warning",
-                title="Humongous objects take a large share of the G1 heap",
+                title="High G1 humongous region footprint or allocation pressure",
+                confidence="medium",
                 evidence=evidence,
                 action=advice_for("g1_humongous", major).text,
                 source=_sources(advice_for("g1_humongous", major)),
@@ -877,7 +882,7 @@ def build_findings(
     # ---- metaspace
     if taken := warnings.claim("metaspace_full_gc"):
         current = (
-            f" (currently {config.metaspace_size_bytes // 1048576} MB)"
+            f" (currently {config.metaspace_size_bytes // 1048576} MiB)"
             if config and config.metaspace_size_bytes
             else ""
         )
@@ -1048,6 +1053,15 @@ def build_findings(
             )
         )
 
+    if coverage and (
+        coverage.unparsed_candidate_lines
+        or (coverage.truncated_final_record and summary.includes_log_tail)
+    ):
+        for finding in findings:
+            if finding.confidence == "high" and (
+                finding.role == "symptom" or finding.code in {"live_set_growing", "live_set_step"}
+            ):
+                finding.confidence = "medium"
     findings.sort(key=lambda f: (SEVERITY_ORDER[f.severity], ROLE_ORDER[f.role]))
     return findings
 

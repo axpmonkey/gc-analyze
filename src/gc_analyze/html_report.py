@@ -258,8 +258,10 @@ def render_html(
         else ""
     )
     diagnosis = f"<p>{_text(by_id['diagnosis'].text, clean)}</p>" if "diagnosis" in by_id else ""
-    first = "".join(_section(by_id[name], clean) for name in ("story", "actions") if name in by_id)
-    placed = {"header", "unparsed", "diagnosis", "story", "actions"}
+    first = "".join(
+        _section(by_id[name], clean) for name in ("summary", "story", "actions") if name in by_id
+    )
+    placed = {"summary", "header", "unparsed", "diagnosis", "story", "actions"}
     rest = [section for section in sections if section.id not in placed]
     return (
         '<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8">'

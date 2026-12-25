@@ -21,6 +21,10 @@ gc-analyze = "gc_analyze.cli:app"
 [project.gui-scripts]
 gc-analyze-gui = "gc_analyze.gui.app:main"
 
+[tool.uv]
+# pip-audit uses filelock through CacheControl's file cache.
+constraint-dependencies = ["filelock>=4.7.0"]
+
 [tool.ruff]
 target-version = "py314"
 line-length = 100

@@ -25,6 +25,8 @@ from .analysis import (
     describe_trend_numbers,
     format_duration,
     format_mb_per_hour,
+    format_short_pause,
+    format_size_kb,
     format_time,
     window_name,
 )
@@ -109,18 +111,17 @@ class ReportContext:
 
 
 def format_seconds(seconds: float) -> str:
-    """Seconds for display: '0.123s', '72.0s (1.2m)'."""
+    """Seconds for display: '123 ms', '72.0s (1.2m)'."""
+    if seconds < 1:
+        return format_short_pause(seconds)
     if seconds > 60:
         return f"{seconds:.1f}s ({seconds / 60:.1f}m)"
     return f"{seconds:.3f}s"
 
 
 def format_kb(kb: float) -> str:
-    """KB as '512 MB' / '1.25 GB'."""
-    mb = kb / 1024
-    if mb >= 1024:
-        return f"{mb / 1024:.2f} GB"
-    return f"{mb:.0f} MB"
+    """KB as '512 MiB' / '1.25 GiB'."""
+    return format_size_kb(kb)
 
 
 def event_time(event: GCEvent) -> str:
@@ -222,7 +223,7 @@ def _interpret_gc_overhead(summary: GCSummary) -> str:
         )
     if summary.gc_overhead_pct > limits.gc_overhead_warning_percentage:
         return f"over the {limits.gc_overhead_warning_percentage:g}% warning limit"
-    return f"under the {limits.gc_overhead_warning_percentage:g}% warning limit"
+    return f"within the {limits.gc_overhead_warning_percentage:g}% warning limit"
 
 
 def _interpret_p99_pause(summary: GCSummary) -> str:
@@ -241,15 +242,16 @@ def describe_p99(summary: GCSummary) -> str:
         return (
             f"n/a (only {summary.total_event_count} pauses; a P99 needs about {MIN_PAUSES_FOR_P99})"
         )
+    worst = format_seconds(summary.worst_p99_seconds)
     if summary.worst_p99_kind is None:
         return (
-            f"{summary.worst_p99_seconds:.3f}s over all {summary.worst_p99_count} pauses "
-            f"({_interpret_p99_pause(summary)})"
+            f"{worst} over all {summary.worst_p99_count} pauses ({_interpret_p99_pause(summary)})"
         )
     return (
-        f"{summary.worst_p99_seconds:.3f}s for the {summary.worst_p99_count} "
+        f"{worst} for the {summary.worst_p99_count} "
         f"{summary.worst_p99_kind} pauses, the slowest kind with enough pauses for a P99 "
-        f"({_interpret_p99_pause(summary)}); all pauses together {summary.overall_pauses.p99:.3f}s"
+        f"({_interpret_p99_pause(summary)}); all pauses together "
+        f"{format_seconds(summary.overall_pauses.p99)}"
     )
 
 
@@ -267,6 +269,8 @@ def _overhead_text(summary: GCSummary) -> str:
         return "n/a (single pause: no elapsed time to measure against)"
     if summary.requested_window_covered is False:
         return f"{summary.gc_overhead_pct:.2f}% (requested-window share unavailable)"
+    if not summary.overhead_assessed:
+        return f"{summary.gc_overhead_pct:.2f}% (too short to assess sustained overhead)"
     return f"{summary.gc_overhead_pct:.2f}% ({_interpret_gc_overhead(summary)})"
 
 
@@ -309,7 +313,7 @@ def build_timeline_table(summary: GCSummary) -> tuple[list[str], list[list[str]]
         else:
             heap_text = f"{format_kb(bucket.heap_after_kb)} ({bucket.heap_after_percentage:.1f}%)"
         pause_share = (
-            f"{bucket.paused_percentage:.3f}% ({bucket.paused_seconds:.3f} s)"
+            f"{bucket.paused_percentage:.3f}% ({format_seconds(bucket.paused_seconds)})"
             if 0 < bucket.paused_seconds < 1
             else f"{bucket.paused_percentage:.1f}% ({bucket.paused_seconds:.1f} s)"
         )
@@ -413,7 +417,24 @@ def build_cause_rows(summary: GCSummary) -> tuple[list[str], list[list[str]]]:
 
 def build_overhead_rows(summary: GCSummary) -> list[tuple[str, str]]:
     """Time in GC."""
-    rows = [("Total time in GC pauses", f"{summary.total_gc_time_sec:.1f} seconds")]
+    rows = [
+        ("Total time in GC pauses", format_seconds(summary.total_gc_time_sec)),
+        ("Sum of full event durations", format_seconds(summary.overall_pauses.total)),
+    ]
+    if abs(summary.total_gc_time_sec - summary.overall_pauses.total) > 1e-9:
+        rows.append(
+            (
+                "Elapsed time basis",
+                "Overlapping timestamps count once. Window boundaries clip elapsed time only.",
+            )
+        )
+    for run, share in sorted(summary.run_pause_shares.items()):
+        rows.append(
+            (
+                f"Run {run} pause share",
+                f"{share:.2f}%" if share is not None else "short observation",
+            )
+        )
     if summary.overhead_measured:
         rows.append((f"GC pause share ({summary.window_basis})", f"{summary.gc_overhead_pct:.2f}%"))
         rows.append(
@@ -588,6 +609,12 @@ def build_floor_rows(summary: GCSummary) -> list[tuple[str, str]]:
     """Old-gen floor trend headline."""
     trend = summary.floor_trend
     rows = [("Measurement used for trend", trend.measurement or "none available")]
+    if trend.assessed or trend.step_change:
+        rows.append(("Retention pattern", trend.pattern))
+    if trend.residual_correlation is not None:
+        rows.append(("Lag-one correlation of residuals", f"{trend.residual_correlation:.2f}"))
+    if trend.forecast_limit:
+        rows.append(("Projection withheld", trend.forecast_limit))
     if trend.latest_run_only:
         rows.append(("JVM runs", "the latest run only; earlier runs had a different heap"))
     if trend.capacity_kb:
@@ -628,7 +655,7 @@ def build_floor_rows(summary: GCSummary) -> list[tuple[str, str]]:
                     f"{format_mb_per_hour(trend.slope_high_mb_per_hour)}",
                 )
             )
-        growth = f"{trend.growth_mb or 0.0:+.0f} MB"
+        growth = f"{trend.growth_mb or 0.0:+.0f} MiB"
         if trend.growth_pct_of_capacity is not None:
             growth += f" ({trend.growth_pct_of_capacity:+.1f}% of capacity)"
         rows.append(("Growth over the span", f"{growth} in {trend.span_hours:.1f} h"))
@@ -647,6 +674,8 @@ def build_floor_rows(summary: GCSummary) -> list[tuple[str, str]]:
         rows.append(("Verdict", verdicts[trend.direction or "stable"]))
         if to_capacity := describe_time_to_capacity(trend):
             rows.append(("Projection", to_capacity))
+    elif trend.assessed:
+        rows.append(("Descriptive trend", f"{trend.pattern}, {describe_trend_numbers(trend)}"))
     else:
         rows.append(("Trend", f"not assessed: {trend.reason}"))
     return rows
@@ -731,13 +760,25 @@ def build_trend_table(summary: GCSummary) -> tuple[list[str], list[list[str]]]:
         "Period",
         f"Average {measure} after a pause (% of {summary.old_pct_basis})",
         "Full GCs",
+        "Est. allocation (MiB/s)",
+        "Mean heap freed per Young/Mixed/Full (MiB)",
     ]
     rows: list[list[str]] = []
     for name in ("early", "middle", "late"):
         if period := summary.period_stats.get(name):
             avg = period.average_old_gen_percentage
             rows.append(
-                [name, f"{avg:.1f}%" if avg is not None else "—", str(period.full_gc_count)]
+                [
+                    name,
+                    f"{avg:.1f}%" if avg is not None else "—",
+                    str(period.full_gc_count),
+                    f"{period.allocation_mb_sec:.2f} ({period.allocation_basis})"
+                    if period.allocation_mb_sec is not None
+                    else "—",
+                    f"{period.mean_reclaimed_mb:.2f}"
+                    if period.mean_reclaimed_mb is not None
+                    else "—",
+                ]
             )
     return headers, rows
 
@@ -748,16 +789,31 @@ def build_allocation_rows(summary: GCSummary) -> list[tuple[str, str]]:
     if summary.allocation_rate_mb_sec is not None:
         rows.append(
             (
-                "Allocation rate (between GCs, while the application runs)",
-                f"{summary.allocation_rate_mb_sec:.2f} MB/s ({summary.allocation_basis})",
+                "Estimated allocation rate (between GCs, while the application runs)",
+                f"{summary.allocation_rate_mb_sec:.2f} MiB/s ({summary.allocation_basis})",
             )
         )
     if summary.total_promoted_kb:
-        rows.append(("Average promotion per young GC", format_kb(summary.avg_promotion_kb)))
+        region_based = summary.promotion_basis == "G1 region counts"
+        rows.append(
+            (
+                "Estimated old-region growth per young GC"
+                if region_based
+                else "Estimated average promotion per young GC",
+                format_kb(summary.avg_promotion_kb),
+            )
+        )
         promoted = format_kb(summary.total_promoted_kb)
         if summary.promotion_rate_mb_sec is not None:
-            promoted += f" ({summary.promotion_rate_mb_sec:.2f} MB/s)"
-        rows.append(("Promoted to old gen by young GCs, total", promoted))
+            promoted += f" ({summary.promotion_rate_mb_sec:.2f} MiB/s)"
+        rows.append(
+            (
+                "Estimated old-region growth during young GCs (region counts)"
+                if region_based
+                else "Estimated promotion during young GCs (old occupancy change)",
+                promoted,
+            )
+        )
     return rows
 
 
@@ -956,12 +1012,15 @@ def build_g1_rows(summary: GCSummary) -> list[tuple[str, str]]:
         rows.append(("Humongous region footprint, peak", peak))
     if g1.humongous_allocation_mb_sec is not None:
         share = (
-            f" ({g1.humongous_allocation_share_pct:.1f}% of all allocation)"
+            f" ({g1.humongous_allocation_share_pct:.1f}% of allocation, incl. region slack)"
             if g1.humongous_allocation_share_pct is not None
             else ""
         )
         rows.append(
-            ("Humongous allocation rate", f"{g1.humongous_allocation_mb_sec:.2f} MB/s{share}")
+            (
+                "Estimated humongous region growth rate",
+                f"{g1.humongous_allocation_mb_sec:.2f} MiB/s{share}",
+            )
         )
     rows += [
         ("Evacuation failures", str(g1.evacuation_failure_count)),
@@ -1027,7 +1086,7 @@ def build_metaspace_rows(summary: GCSummary) -> list[tuple[str, str]]:
         rows.append(
             (
                 "Growth after warm-up",
-                f"{meta.metaspace_growth_kb / 1024:+.0f} MB"
+                f"{meta.metaspace_growth_kb / 1024:+.0f} MiB"
                 if meta.growth_measured
                 else "n/a (no samples after warm-up)",
             )
@@ -1131,6 +1190,8 @@ def describe_floor_trend(summary: GCSummary) -> str:
         "stable": "no material growth",
         "unclear": "no consistent trend",
     }[trend.direction or "stable"]
+    if trend.pattern in ("declining", "plateau", "accelerating", "step"):
+        direction = trend.pattern
     projection = describe_time_to_capacity(trend)
     return (
         f"{what} {first_last} across {len(floors)} samples. {direction}, "
@@ -1172,6 +1233,15 @@ def describe_leak_risk(summary: GCSummary) -> str:
     """The leak verdict in words, with its one-line reason."""
     leak = summary.leak
     text = LEAK_VERDICT_TEXT[leak.verdict]
+    trend = summary.floor_trend
+    if leak.verdict == "none" and trend.pattern == "plateau":
+        return "recent post-GC occupancy leveled off after rising"
+    if leak.verdict == "none" and trend.pattern == "declining":
+        return "comparable post-GC occupancy is declining"
+    if leak.verdict == "growing" and trend.pattern == "accelerating":
+        return "post-GC growth is accelerating"
+    if leak.verdict == "not_assessed" and trend.forecast_limit:
+        return f"{text} ({trend.forecast_limit})"
     if leak.verdict == "not_assessed" and leak.basis == "upper bound":
         return f"{text} (only an upper bound on retained heap is available)"
     if leak.verdict == "not_assessed":
@@ -1198,10 +1268,37 @@ def build_summary_rows(ctx: ReportContext) -> list[tuple[str, str]]:
     summary = ctx.summary
     heap = summary.heap
     basis = "max heap" if heap.max_heap_known else "committed heap"
+    findings = report_findings(ctx)
+    confidence = summary.observation_confidence
+    limits = ", ".join(summary.observation_limits)
     rows: list[tuple[str, str]] = [
-        ("Status", determine_overall_status(report_findings(ctx))[0]),
+        ("Status", determine_overall_status(findings)[0]),
+        ("Observation confidence", f"{confidence} ({limits})" if limits else confidence),
         ("Retention assessment", describe_leak_risk(summary)),
     ]
+    if findings:
+        primary = findings[0]
+        rows.append(("Primary observation", primary.title))
+        if primary.action:
+            rows.append(("Next action", primary.action.split(". ")[0]))
+    elif limits:
+        rows.append(("Next action", "Collect a longer complete log under representative load."))
+    policy = summary.thresholds
+    rows.append(
+        (
+            "Pause policy",
+            f"{policy.workload} · P99 > {format_seconds(policy.pause_warning_seconds)}"
+            f" · single ≥ {format_seconds(policy.longest_pause_warning_seconds)}",
+        )
+    )
+    if summary.pause_limit_count:
+        rows.append(
+            (
+                "Single pause limit reached",
+                f"{summary.pause_limit_count} total, "
+                f"up to {summary.pause_limit_peak_per_minute} in one minute",
+            )
+        )
     if ctx.events:
         first = min(ctx.events, key=lambda e: e.pause_start)
         last = max(ctx.events, key=lambda e: e.pause_end)
@@ -1251,6 +1348,14 @@ def build_summary_rows(ctx: ReportContext) -> list[tuple[str, str]]:
     worst = next((w for w in summary.worst_pause_shares if w.window_seconds == 300.0), None)
     if worst is not None:
         rows.append(("Worst 5 minutes", format_pause_share(worst)))
+    if summary.total_event_count:
+        rows.append(
+            (
+                "Median / P95",
+                f"{format_seconds(summary.overall_pauses.median)} / "
+                f"{format_seconds(summary.overall_pauses.p95)}",
+            )
+        )
     rows.append(("P99 pause (full event durations)", describe_p99(summary)))
     if ctx.events:
         rows.append(
@@ -1380,9 +1485,18 @@ def build_sections(ctx: ReportContext) -> list[Section]:
             )
         )
 
-    # 1. What is wrong, ranked, with evidence and action
+    # Lead with the decision and evidence limits, then give ranked findings.
     findings = report_findings(ctx)
     status_style = determine_overall_status(findings)[1]
+    out.append(
+        Section(
+            id="summary",
+            title="Summary",
+            kind="kv",
+            rows=build_summary_rows(ctx),
+            style=status_style,
+        )
+    )
     story = build_story(s, findings, ctx.events)
     if story is not None:
         numbered = [f"{number}. {step}" for number, step in enumerate(story.steps, start=1)]
@@ -1413,16 +1527,6 @@ def build_sections(ctx: ReportContext) -> list[Section]:
             style=status_style,
         )
     )
-    # 2. The run in one block
-    out.append(
-        Section(
-            id="summary",
-            title="Summary",
-            kind="kv",
-            rows=build_summary_rows(ctx),
-            style=status_style,
-        )
-    )
     # 3. When it happened
     if s.timeline:
         timeline = _table(
@@ -1441,15 +1545,16 @@ def build_sections(ctx: ReportContext) -> list[Section]:
             )
         )
 
-    # 4. How far the data can be trusted
+    # Keep input quality and JVM settings together in the appendix.
+    appendix: list[Section] = []
     if s.data_notes:
-        out.append(
+        appendix.append(
             Section(
                 id="notes", title="Data Notes", kind="bullets", items=s.data_notes, style="info"
             )
         )
     without_heap = s.total_event_count - s.heap.events_with_heap_data
-    out.append(
+    appendix.append(
         _kv(
             "coverage",
             "Parsing Coverage",
@@ -1457,9 +1562,11 @@ def build_sections(ctx: ReportContext) -> list[Section]:
         )
     )
     if len(ctx.file_coverages) > 1:
-        out.append(_table("files", "Input Files", build_file_coverage_table(ctx.file_coverages)))
+        appendix.append(
+            _table("files", "Input Files", build_file_coverage_table(ctx.file_coverages))
+        )
     if len(ctx.segments) > 1:
-        out.append(
+        appendix.append(
             _table(
                 "segments",
                 f"JVM Runs Found (analyzing {ctx.segment_label})",
@@ -1467,7 +1574,7 @@ def build_sections(ctx: ReportContext) -> list[Section]:
             )
         )
     if ctx.restarts:
-        out.append(
+        appendix.append(
             _table(
                 "restarts",
                 "JVM Restarts (the log does not say why a JVM ended)",
@@ -1476,7 +1583,7 @@ def build_sections(ctx: ReportContext) -> list[Section]:
         )
     if ctx.events:
         first, last = ctx.events[0], ctx.events[-1]
-        out.append(
+        appendix.append(
             _kv(
                 "window",
                 "Time Window",
@@ -1492,9 +1599,9 @@ def build_sections(ctx: ReportContext) -> list[Section]:
 
     # 5. Details
     if environment := build_environment_rows(s):
-        out.append(_kv("environment", "JVM & Host", environment))
+        appendix.append(_kv("environment", "JVM & Host", environment))
     if s.jvm_heap_config:
-        out.append(
+        appendix.append(
             _kv(
                 "config",
                 "JVM Heap & GC Tuning Configuration",
@@ -1508,6 +1615,28 @@ def build_sections(ctx: ReportContext) -> list[Section]:
     out.append(_kv("overhead", "GC Pause Time and Share", build_overhead_rows(s)))
     out.append(_kv("heap", "Heap Utilization", build_heap_rows(s)))
     out.append(_table("pauses", "Pause Time Analysis", build_pause_distribution_table(s)))
+    if s.pause_bands:
+        out.append(
+            _table(
+                "impact",
+                "Pause impact by full duration (lower bound included)",
+                (
+                    ["From", "Below", "Count", "Share", "Time paused"],
+                    [
+                        [
+                            format_seconds(band.lower_seconds),
+                            format_seconds(band.upper_seconds)
+                            if band.upper_seconds is not None
+                            else "∞",
+                            str(band.count),
+                            f"{band.percentage:.2f}%",
+                            format_seconds(band.total_seconds),
+                        ]
+                        for band in s.pause_bands
+                    ],
+                ),
+            )
+        )
     if violations := build_pause_violation_rows(s):
         out.append(_kv("violations", "Pause Threshold Violations", violations))
     if s.top_pauses:
@@ -1537,7 +1666,7 @@ def build_sections(ctx: ReportContext) -> list[Section]:
         out.append(_kv("metaspace", "Metaspace", build_metaspace_rows(s)))
 
     leak = s.leak
-    leak_text = f"Verdict: {LEAK_VERDICT_TEXT[leak.verdict]}"
+    leak_text = f"Verdict: {describe_leak_risk(s)}"
     if leak.basis:
         leak_text += f"\nMeasured from: {leak.basis}"
     if leak.evidence:
@@ -1551,6 +1680,7 @@ def build_sections(ctx: ReportContext) -> list[Section]:
             style=_leak_style(s),
         )
     )
+    out.extend(appendix)
     return out
 
 

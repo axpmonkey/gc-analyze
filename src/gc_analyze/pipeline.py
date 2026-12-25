@@ -398,6 +398,10 @@ def run_analysis(
                 and (window_end is None or observed[run][0] < window_end)
             )
         single_run = next(iter(runs)) if len(runs) == 1 else None
+        last_run = all_events[-1].segment
+        includes_tail = last_run in runs and (
+            window_end is None or (last_run in observed and window_end >= observed[last_run][1])
+        )
         summary = build_comprehensive_summary(
             window_events,
             thresholds,
@@ -408,16 +412,17 @@ def run_analysis(
             if single_run is not None
             else None,
             max_heap_by_segment={run: max_heap_by_run[run] for run in runs},
+            incomplete_input=bool(
+                coverage.unparsed_candidate_lines
+                or (coverage.truncated_final_record and includes_tail)
+            ),
             window_start=window_start,
             window_end=window_end,
             observed_bounds={run: observed[run] for run in runs if run in observed},
             side_records=side_records_of(runs, window_start, window_end),
             environment=environments[single_run] if single_run is not None else None,
         )
-        last_run = all_events[-1].segment
-        summary.includes_log_tail = last_run in runs and (
-            window_end is None or (last_run in observed and window_end >= observed[last_run][1])
-        )
+        summary.includes_log_tail = includes_tail
         return summary
 
     selected_runs = {event.segment for event in events}

@@ -186,6 +186,8 @@ class GCEvent:
 class DiagnosticThresholds(BaseModel):
     """Configurable thresholds for diagnostic warnings."""
 
+    workload: str = "server"
+    min_overhead_seconds: float = 60.0
     heap_critical_percentage: float = 95.0
     heap_warning_percentage: float = 80.0
 
@@ -244,21 +246,39 @@ class DiagnosticThresholds(BaseModel):
 
     @classmethod
     def for_workload(cls, workload: str) -> DiagnosticThresholds:
-        """Thresholds for a "server" (request-serving, the default) or "batch" workload.
-
-        "batch" restores the limits used before v6: P99 over 5 s / 10 s, and a single pause
-        only matters from 60 s (critical from 300 s).
-        """
+        """Keep legacy profiles stable while allowing stricter latency policies."""
+        profiles = {
+            "low-latency": (0.05, 0.2, 0.2, 1.0, 5.0, 10.0),
+            "web": (0.2, 1.0, 1.0, 5.0, 10.0, 20.0),
+            "batch-sensitive": (5.0, 15.0, 60.0, 120.0, 15.0, 30.0),
+        }
+        if workload in profiles:
+            p99, critical_p99, single, critical_single, overhead, critical_overhead = profiles[
+                workload
+            ]
+            return cls(
+                workload=workload,
+                pause_warning_seconds=p99,
+                pause_critical_seconds=critical_p99,
+                longest_pause_warning_seconds=single,
+                longest_pause_critical_seconds=critical_single,
+                gc_overhead_warning_percentage=overhead,
+                gc_overhead_critical_percentage=critical_overhead,
+            )
         if workload == "server":
             return cls()
         if workload == "batch":
             return cls(
+                workload=workload,
                 pause_warning_seconds=5.0,
                 pause_critical_seconds=10.0,
                 longest_pause_warning_seconds=60.0,
                 longest_pause_critical_seconds=300.0,
             )
-        raise ValueError(f"--workload must be 'server' or 'batch', not {workload!r}")
+        raise ValueError(
+            "--workload must be server, batch, web, low-latency or batch-sensitive. "
+            f"Received {workload!r}"
+        )
 
 
 type LeakVerdictName = Literal["growing", "step_change", "full", "none", "not_assessed"]
@@ -461,6 +481,16 @@ class FileCoverage(BaseModel):
     events: int
     events_without_heap_data: int
     events_with_inconsistent_data: int = 0
+
+
+class PauseBand(BaseModel):
+    """Half-open interval of full event durations."""
+
+    lower_seconds: float
+    upper_seconds: float | None
+    count: int
+    percentage: float
+    total_seconds: float
 
 
 class PauseStats(BaseModel):
@@ -705,6 +735,18 @@ class FloorTrend(BaseModel):
     growth_pct_of_capacity: float | None = None
     # "growing": significant and material; "stable": no material growth; "unclear": the
     # floors moved materially but not consistently
+    pattern: Literal[
+        "insufficient",
+        "stable",
+        "declining",
+        "step",
+        "growing",
+        "accelerating",
+        "plateau",
+        "unclear",
+    ] = "insufficient"
+    residual_correlation: float | None = None
+    forecast_limit: str = ""
     direction: Literal["growing", "stable", "unclear"] | None = None
     # 90% confidence interval of the slope (Sen), and the hours until the floor reaches
     # capacity at those slopes if growth stays linear (None = not within reach)
@@ -781,6 +823,9 @@ class HeapStats(BaseModel):
 class PeriodStatistics(BaseModel):
     """Statistics for a time period."""
 
+    allocation_mb_sec: float | None = None
+    allocation_basis: str | None = None
+    mean_reclaimed_mb: float | None = None
     average_old_gen_percentage: float | None
     full_gc_count: int
 
@@ -908,6 +953,14 @@ class RunHeapPeak(BaseModel):
 class GCSummary(BaseModel):
     """Complete GC analysis summary for one analysis window."""
 
+    run_pause_shares: dict[int, float | None] = Field(default_factory=dict)
+    promotion_basis: str | None = None
+    pause_bands: list[PauseBand] = Field(default_factory=list)
+    pause_limit_count: int = 0
+    pause_limit_peak_per_minute: int = 0
+    overhead_assessed: bool = False
+    observation_limits: list[str] = Field(default_factory=list)
+    observation_confidence: Literal["high", "medium", "low"] = "high"
     # Window
     runtime_seconds: float
     runtime_hours: float

@@ -178,7 +178,7 @@ ADVICE: dict[str, Advice] = {
         "Objects larger than half a region are humongous: they are allocated straight into the "
         "old generation as whole contiguous regions. When humongous regions are many compared "
         "with old regions, the documented remedy is to increase -XX:G1HeapRegionSize so fewer "
-        "objects are humongous (a power of 2 from 1 to 32 MB), or to increase the heap",
+        "objects are humongous (a power of 2 from 1 to 32 MiB), or to increase the heap",
         G1_TUNING,
     ),
     "g1_remark": Advice(
@@ -236,7 +236,7 @@ ADVICE: dict[str, Advice] = {
     ),
     "metaspace_threshold": Advice(
         "A collection is induced each time committed class metadata reaches a high-water mark "
-        "that starts at -XX:MetaspaceSize (platform default 12 to about 20 MB). Set a higher "
+        "that starts at -XX:MetaspaceSize (platform default 12 to about 20 MiB). Set a higher "
         "-XX:MetaspaceSize to avoid these early collections",
         CONSIDERATIONS_8,
     ),
