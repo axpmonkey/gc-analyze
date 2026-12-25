@@ -240,7 +240,7 @@ Three habits prevent wrong conclusions:
    Without Git, install a release from its zip file instead:
 
    ```sh
-   uv tool install https://github.com/axpmonkey/gc-analyze/archive/refs/tags/v7.2.0.zip
+   uv tool install https://github.com/axpmonkey/gc-analyze/archive/refs/tags/v7.3.0.zip
    ```
 
    uv selects a supported Python (3.14 or 3.15) and downloads it if none is installed.
