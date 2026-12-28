@@ -30,6 +30,8 @@ def parse_jvm_size_to_bytes(value: str, unit: str | None) -> int:
         return num * 1024 * 1024
     elif unit_lower == "g":
         return num * 1024 * 1024 * 1024
+    elif unit_lower == "t":
+        return num * 1024 * 1024 * 1024 * 1024
     return num
 
 
@@ -46,19 +48,19 @@ def parse_jvm_heap_config(log_lines: list[str]) -> JVMHeapConfig | None:
     commandline_pattern = re.compile(r"CommandLine flags:\s*(.+)")
     printed_flags_pattern = re.compile(PRINTED_FLAGS_LINE)  # -XX:+PrintCommandLineFlags
 
-    # Heap-related flag patterns (byte values)
+    # Heap-related flag patterns (byte values, with optional K/M/G/T suffix on echoed commands)
     byte_patterns = {
-        "initial_heap_size_bytes": re.compile(r"-XX:InitialHeapSize=(\d+)"),
-        "max_heap_size_bytes": re.compile(r"-XX:MaxHeapSize=(\d+)"),
-        "new_size_bytes": re.compile(r"-XX:NewSize=(\d+)"),
-        "max_new_size_bytes": re.compile(r"-XX:MaxNewSize=(\d+)"),
-        "old_size_bytes": re.compile(r"-XX:OldSize=(\d+)"),
-        "max_ram_bytes": re.compile(r"-XX:MaxRAM=(\d+)"),
-        "soft_max_heap_size_bytes": re.compile(r"-XX:SoftMaxHeapSize=(\d+)"),
-        "metaspace_size_bytes": re.compile(r"-XX:MetaspaceSize=(\d+)"),
-        "max_metaspace_size_bytes": re.compile(r"-XX:MaxMetaspaceSize=(\d+)"),
-        "max_direct_memory_size_bytes": re.compile(r"-XX:MaxDirectMemorySize=(\d+)"),
-        "g1_heap_region_size_bytes": re.compile(r"-XX:G1HeapRegionSize=(\d+)"),
+        "initial_heap_size_bytes": re.compile(r"-XX:InitialHeapSize=(\d+)([kmgtKMGT])?\b"),
+        "max_heap_size_bytes": re.compile(r"-XX:MaxHeapSize=(\d+)([kmgtKMGT])?\b"),
+        "new_size_bytes": re.compile(r"-XX:NewSize=(\d+)([kmgtKMGT])?\b"),
+        "max_new_size_bytes": re.compile(r"-XX:MaxNewSize=(\d+)([kmgtKMGT])?\b"),
+        "old_size_bytes": re.compile(r"-XX:OldSize=(\d+)([kmgtKMGT])?\b"),
+        "max_ram_bytes": re.compile(r"-XX:MaxRAM=(\d+)([kmgtKMGT])?\b"),
+        "soft_max_heap_size_bytes": re.compile(r"-XX:SoftMaxHeapSize=(\d+)([kmgtKMGT])?\b"),
+        "metaspace_size_bytes": re.compile(r"-XX:MetaspaceSize=(\d+)([kmgtKMGT])?\b"),
+        "max_metaspace_size_bytes": re.compile(r"-XX:MaxMetaspaceSize=(\d+)([kmgtKMGT])?\b"),
+        "max_direct_memory_size_bytes": re.compile(r"-XX:MaxDirectMemorySize=(\d+)([kmgtKMGT])?\b"),
+        "g1_heap_region_size_bytes": re.compile(r"-XX:G1HeapRegionSize=(\d+)([kmgtKMGT])?\b"),
     }
 
     # Integer/percentage patterns
@@ -120,9 +122,9 @@ def parse_jvm_heap_config(log_lines: list[str]) -> JVMHeapConfig | None:
     }
 
     # Also support -Xms, -Xmx, -Xmn formats
-    xms_pattern = re.compile(r"-Xms(\d+)([kmgKMG])?")
-    xmx_pattern = re.compile(r"-Xmx(\d+)([kmgKMG])?")
-    xmn_pattern = re.compile(r"-Xmn(\d+)([kmgKMG])?")
+    xms_pattern = re.compile(r"-Xms(\d+)([kmgtKMGT])?\b")
+    xmx_pattern = re.compile(r"-Xmx(\d+)([kmgtKMGT])?\b")
+    xmn_pattern = re.compile(r"-Xmn(\d+)([kmgtKMGT])?\b")
 
     # Search for CommandLine flags
     config_dict: dict[str, Any] = {}
@@ -137,7 +139,9 @@ def parse_jvm_heap_config(log_lines: list[str]) -> JVMHeapConfig | None:
             # Parse byte-value flags
             for field, pattern in byte_patterns.items():
                 if field_match := pattern.search(flags_str):
-                    config_dict[field] = int(field_match.group(1))
+                    config_dict[field] = parse_jvm_size_to_bytes(
+                        field_match.group(1), field_match.group(2)
+                    )
 
             # Parse integer/percentage flags
             for field, pattern in int_patterns.items():
@@ -175,7 +179,10 @@ def parse_jvm_heap_config(log_lines: list[str]) -> JVMHeapConfig | None:
     unified_region_size_pattern = re.compile(
         r"Heap region size:\s*(\d+)\s*(MB|KB|M|K)?", re.IGNORECASE
     )
-    unified_workers_pattern = re.compile(r"Using\s+(\d+)\s+workers?\s+of\s+(\d+)")
+    unified_workers_pattern = re.compile(
+        r"Using\s+(\d+)\s+workers?\s+of\s+(\d+)(?:\s+for\s+(?P<role>\S+))?"
+    )
+    concurrent_worker_roles = frozenset({"marking", "rebuild", "concurrent"})
 
     for line in log_lines:
         if "g1_heap_region_size_bytes" not in from_flags and (
@@ -185,16 +192,20 @@ def parse_jvm_heap_config(log_lines: list[str]) -> JVMHeapConfig | None:
             unit = (match.group(2) or "M").upper()
             multiplier = 1024 if unit in ("KB", "K") else 1024 * 1024
             config_dict["g1_heap_region_size_bytes"] = size_value * multiplier
-        if "parallel_gc_threads" not in config_dict and (
-            match := unified_workers_pattern.search(line)
-        ):
-            config_dict["parallel_gc_threads"] = int(match.group(2))
-        if "[gc,init" in line:
+        if match := unified_workers_pattern.search(line):
+            role = (match.group("role") or "").lower()
+            if role in concurrent_worker_roles:
+                if "conc_gc_threads" not in config_dict:
+                    config_dict["conc_gc_threads"] = int(match.group(2))
+            elif "parallel_gc_threads" not in config_dict:
+                config_dict["parallel_gc_threads"] = int(match.group(2))
+        if "[gc,init" in line or "Heap " in line or "Workers:" in line:
             # JDK 17+ prints the sizing the JVM settled on, whatever flags produced it
             for pattern, field in _INIT_SIZES:
                 if field not in config_dict and (match := pattern.search(line)):
                     config_dict[field] = int(
-                        float(match.group("value")) * _UNIT_BYTES[match.group("unit")]
+                        float(match.group("value").replace(",", "."))
+                        * _UNIT_BYTES[match.group("unit")]
                     )
             for pattern, field in _INIT_COUNTS:
                 if field not in config_dict and (match := pattern.search(line)):
@@ -210,21 +221,21 @@ def parse_jvm_heap_config(log_lines: list[str]) -> JVMHeapConfig | None:
 #   JDK 11:  "[gc,heap,coops] Heap address: 0x0000000740000000, size: 3072 MB, ..."
 #   JDK 17+: "[gc,init] Heap Max Capacity: 3G"
 _UNIFIED_MAX_HEAP = (
-    re.compile(r"Heap Max Capacity:\s+(?P<value>\d+(?:\.\d+)?)(?P<unit>[KMGT]?)B?\b"),
+    re.compile(r"Heap Max Capacity:\s+(?P<value>\d+(?:[.,]\d+)?)(?P<unit>[KMGT]?)B?\b"),
     re.compile(r"Heap address: 0x[0-9a-fA-F]+, size: (?P<value>\d+) (?P<unit>[KMGT]?)B\b"),
 )
 _UNIT_BYTES = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
 
 
 # JDK 17+ "[gc,init]" sizing and worker lines
-_INIT_SIZE = r":\s+(?P<value>\d+(?:\.\d+)?)(?P<unit>[KMGT]?)B?\b"
+_INIT_SIZE = r":\s+(?P<value>\d+(?:[.,]\d+)?)(?P<unit>[KMGT]?)B?\b"
 _INIT_SIZES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"Heap Min Capacity" + _INIT_SIZE), "min_heap_size_bytes"),
     (re.compile(r"Heap Initial Capacity" + _INIT_SIZE), "initial_heap_size_bytes"),
 )
 _INIT_COUNTS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\] Parallel Workers: (?P<count>\d+)"), "parallel_gc_threads"),
-    (re.compile(r"\] Concurrent Workers: (?P<count>\d+)"), "conc_gc_threads"),
+    (re.compile(r"(?:\]|^)\s*Parallel Workers: (?P<count>\d+)"), "parallel_gc_threads"),
+    (re.compile(r"(?:\]|^)\s*Concurrent Workers: (?P<count>\d+)"), "conc_gc_threads"),
 )
 
 
@@ -235,7 +246,9 @@ def parse_max_heap_from_log(log_lines: list[str]) -> int | None:
             continue
         for pattern in _UNIFIED_MAX_HEAP:
             if match := pattern.search(line):
-                return int(float(match.group("value")) * _UNIT_BYTES[match.group("unit")])
+                return int(
+                    float(match.group("value").replace(",", ".")) * _UNIT_BYTES[match.group("unit")]
+                )
     return None
 
 
@@ -243,11 +256,14 @@ _SIZE_ARG = re.compile(r"^(?P<value>\d+(?:\.\d+)?)\s*(?P<unit>[kmgtKMGT]?)[bB]?$
 
 
 def parse_size_argument(text: str) -> int:
-    """Parse a size like "4g", "3072m", "4294967296" into bytes."""
+    """Parse a positive size like "4g", "3072m", "4294967296" into bytes."""
     match = _SIZE_ARG.match(text.strip())
     if match is None:
         raise ValueError(f"not a size: {text!r} (use e.g. 4g, 3072m)")
-    return int(float(match.group("value")) * _UNIT_BYTES[match.group("unit").upper()])
+    size_bytes = int(float(match.group("value")) * _UNIT_BYTES[match.group("unit").upper()])
+    if size_bytes < 1024:
+        raise ValueError(f"size must be at least 1 KiB: {text!r}")
+    return size_bytes
 
 
 # Java 8 header:
@@ -284,7 +300,7 @@ def parse_jvm_environment(log_lines: list[str]) -> JVMEnvironment | None:
             if match.group("swap") is not None:
                 found.setdefault("swap_total_kb", int(match.group("swap")))
                 found.setdefault("swap_free_kb", int(match.group("swap_free")))
-        elif "[gc,init" in line:
+        elif "[gc,init" in line or line.startswith("["):
             if match := _INIT_VERSION.search(line):
                 found.setdefault("jvm_version", match.group("version"))
             elif match := _INIT_CPUS.search(line):

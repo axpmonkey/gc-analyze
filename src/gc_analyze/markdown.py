@@ -87,6 +87,10 @@ def _cell(text: str) -> str:
     return sanitize_text(text).replace("|", "\\|").replace("\n", " ")
 
 
+def _inline(text: str) -> str:
+    return sanitize_text(text).replace("\n", " ")
+
+
 def _render_section(section: Section) -> str:
     title = sanitize_text(section.title)
     if section.id == "header":
@@ -96,7 +100,7 @@ def _render_section(section: Section) -> str:
     if section.kind == "kv":
         lines = [f"## {title}\n\n"]
         lines += [
-            f"- **{_cell(k)}:** {_cell(v)}\n" if v else f"- **{_cell(k)}**\n"
+            f"- **{_inline(k)}:** {_inline(v)}\n" if v else f"- **{_inline(k)}**\n"
             for k, v in section.rows
         ]
         return "".join(lines) + "\n"
@@ -117,8 +121,10 @@ def _render_section(section: Section) -> str:
             return f"## {title}\n\n{section.text}\n\n"
         parts = [f"## {title}\n\n"]
         for number, finding in enumerate(section.findings, 1):
-            parts.append(f"### {number}. [{finding.severity.upper()}] {_cell(finding.title)}\n\n")
-            parts += [f"- **{label}:** {_cell(value)}\n" for label, value in finding_lines(finding)]
+            parts.append(f"### {number}. [{finding.severity.upper()}] {_inline(finding.title)}\n\n")
+            parts += [
+                f"- **{label}:** {_inline(value)}\n" for label, value in finding_lines(finding)
+            ]
             parts.append("\n")
         return "".join(parts)
     body = sanitize_text(section.text).replace("\n", "  \n")
@@ -136,13 +142,18 @@ def render_markdown(sections: list[Section], generated: datetime | None = None) 
 def evenly_spaced_rows(section: Section, limit: int) -> Section:
     """The table with ``limit`` of its rows, first and last kept; its title says so."""
     rows = section.table_rows
+    total = section.total_rows if section.total_rows is not None else len(rows)
+    base_title = (
+        section.title.split(" (", 1)[0] if section.total_rows is not None else section.title
+    )
     step = (len(rows) - 1) / (limit - 1)
     return Section(
         id=section.id,
-        title=f"{section.title} ({limit} of {len(rows)}, evenly spaced)",
+        title=f"{base_title} ({limit} of {total}, evenly spaced)",
         kind=section.kind,
         headers=section.headers,
         table_rows=[rows[round(index * step)] for index in range(limit)],
+        total_rows=total,
     )
 
 
@@ -209,25 +220,42 @@ def render_brief_markdown(sections: list[Section], generated: datetime | None = 
     text = ""
     chosen: list[Section] = []
     for detail in BRIEF_SHRINK_STEPS:
-        chosen = [
-            _brief_section(by_id[i], detail)
-            for i in BRIEF_SECTION_IDS
-            if i in by_id
-            and not (i == "floors" and detail.floors == 0)
-            and not (i == "notes" and not detail.data_notes)
-            and not (i == "actions" and not detail.actions)
-        ]
+        chosen = []
+        for i in BRIEF_SECTION_IDS:
+            if (
+                i not in by_id
+                or (i == "floors" and detail.floors == 0)
+                or (i == "notes" and not detail.data_notes)
+                or (i == "actions" and not detail.actions)
+            ):
+                continue
+            brief_sec = _brief_section(by_id[i], detail)
+            if brief_sec.id == "config" and not brief_sec.rows:
+                continue
+            chosen.append(brief_sec)
         text = render_markdown(chosen, generated).replace(
             "# GC Analysis Report", "# GC Analysis (brief)", 1
         )
         if len(text.encode()) <= BRIEF_MAX_BYTES:
             return text
+    minimal = BRIEF_SHRINK_STEPS[-1]
+    by_brief = {i: _brief_section(by_id[i], minimal) for i in BRIEF_SECTION_IDS if i in by_id}
     for kept in (
-        {"header", "summary", "findings", "diagnosis", "story", "actions", "coverage", "segments"},
-        {"header", "summary", "findings"},
+        (
+            "header",
+            "unparsed",
+            "summary",
+            "findings",
+            "diagnosis",
+            "story",
+            "actions",
+            "coverage",
+            "segments",
+        ),
+        ("header", "unparsed", "summary", "findings"),
     ):
         text = render_markdown(
-            [section for section in chosen if section.id in kept or section.id == "brief_findings"],
+            [by_brief[i] for i in kept if i in by_brief],
             generated,
         ).replace("# GC Analysis Report", "# GC Analysis (brief)", 1)
         if len(text.encode()) <= BRIEF_MAX_BYTES:

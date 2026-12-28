@@ -66,6 +66,13 @@ def _measure(
     separation = _separation(before, after)
     if max(separation, 1 - separation) < MIN_SEPARATION:
         return None
+    # Reject smooth monotonic drift: a real regime change jumps at the boundary, whereas a
+    # linear ramp splits at the midpoint with only a tiny step between adjacent blocks.
+    edge_width = max(2, min(3, len(before) // 3, len(after) // 3))
+    local_shift = median(after[:edge_width]) - median(before[-edge_width:])
+    direction = 1.0 if new > old else -1.0
+    if local_shift * direction < 0.5 * abs(new - old):
+        return None
     return index, PauseChangeMeasure(name=name, before_seconds=old, after_seconds=new)
 
 

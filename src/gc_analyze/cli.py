@@ -14,6 +14,7 @@ from typing import Annotated, Any
 
 import typer
 from rich.console import Console
+from rich.markup import escape as escape_markup
 from typer.core import TyperGroup
 
 from . import __version__
@@ -220,9 +221,14 @@ def analyze(
     """
     if hide_log_names and html_output is None:
         raise typer.BadParameter("--hide-log-names applies to --html, which is missing")
+    if profile_output is not None and not profile:
+        raise typer.BadParameter("--profile-output requires --profile")
+    json_to_stdout = json_output is not None and str(json_output) == "-"
+    if json_to_stdout and brief and output is None:
+        raise typer.BadParameter(
+            "--json - and --brief both write to stdout; pass --output for --brief"
+        )
     profiler = cProfile.Profile() if profile else None
-    if profiler:
-        profiler.enable()
 
     try:
         jvm_start_dt = parse_time_option(jvm_start, "--jvm-start", None)
@@ -278,6 +284,8 @@ def analyze(
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
 
+    if profiler:
+        profiler.enable()
     try:
         try:
             result = run_analysis(
@@ -290,27 +298,25 @@ def analyze(
                 end=end,
             )
         except NoEventsError as exc:
-            console.print(f"[critical]ERROR: {exc}[/critical]")
-            console.print(
+            status_console.print(f"[critical]ERROR: {escape_markup(str(exc))}[/critical]")
+            status_console.print(
                 f"[critical]{exc.coverage.candidate_lines} GC event lines found, "
                 f"{exc.coverage.parsed_candidate_lines} parsed.[/critical]"
             )
             for sample in exc.coverage.unparsed_samples:
-                console.print(f"  Unparsed sample {sample}", markup=False, highlight=False)
+                status_console.print(f"  Unparsed sample {sample}", markup=False, highlight=False)
             sys.exit(EXIT_CANNOT_ANALYZE)
-        report_on_stdout = (json_output is not None and str(json_output) == "-") or (
-            brief and output is None
-        )
+        report_on_stdout = json_to_stdout or (brief and output is None)
         notify = status_console if report_on_stdout else console
         if verbose:
             for f in result.files:
                 notify.print(
-                    f"[info]{f.path}: {f.parser.gc_type_name} ({f.parser.log_family}), "
+                    f"[info]{escape_markup(str(f.path))}: {escape_markup(f.parser.gc_type_name)} "
+                    f"({escape_markup(f.parser.log_family)}), "
                     f"{f.total_lines} lines, {len(f.events)} pauses[/info]"
                 )
         summary = result.summary
         report = build_report(result)
-        json_to_stdout = json_output is not None and str(json_output) == "-"
 
         if json_to_stdout:
             sys.stdout.write(report.json())
@@ -320,13 +326,17 @@ def analyze(
             render_rich(report.sections)
         if output is not None:
             write_text_atomic(output, report.markdown(brief=brief))
-            notify.print(f"\n[success]✓ Summary exported to {output}[/success]")
+            notify.print(f"\n[success]✓ Summary exported to {escape_markup(str(output))}[/success]")
         if json_output is not None and not json_to_stdout:
             write_text_atomic(json_output, report.json())
-            notify.print(f"[success]✓ JSON report written to {json_output}[/success]")
+            notify.print(
+                f"[success]✓ JSON report written to {escape_markup(str(json_output))}[/success]"
+            )
         if html_output is not None:
             write_text_atomic(html_output, report.html(hide_log_names=hide_log_names))
-            notify.print(f"[success]✓ HTML report written to {html_output}[/success]")
+            notify.print(
+                f"[success]✓ HTML report written to {escape_markup(str(html_output))}[/success]"
+            )
         if export_events_path is not None:
             max_heap_kb = summary.heap.max_heap_kb if summary.heap.max_heap_known else None
             written = export_events(
@@ -336,25 +346,33 @@ def analyze(
                 max_heap_kb=max_heap_kb,
                 max_heap_by_segment=summary.max_heap_by_segment,
             )
-            notify.print(f"[success]✓ {written} events exported to {export_events_path}[/success]")
+            notify.print(
+                f"[success]✓ {written} events exported to "
+                f"{escape_markup(str(export_events_path))}[/success]"
+            )
 
         if profiler:
             profiler.disable()
             if profile_output:
                 profiler.dump_stats(str(profile_output))
-                notify.print(f"\n[info]Profiling data saved to {profile_output}[/info]")
+                notify.print(
+                    f"\n[info]Profiling data saved to {escape_markup(str(profile_output))}[/info]"
+                )
             stream = StringIO()
             stats = pstats.Stats(profiler, stream=stream)
             stats.strip_dirs().sort_stats("cumulative").print_stats(20)
-            notify.print(stream.getvalue())
+            notify.print(stream.getvalue(), markup=False, highlight=False)
 
         code = report.exit_code
         if code:
             sys.exit(code)
 
     except (ValueError, ExportError, OSError) as exc:  # OSError: a log or output file
-        console.print(f"[critical]ERROR: {exc}[/critical]")
+        status_console.print(f"[critical]ERROR: {escape_markup(str(exc))}[/critical]")
         sys.exit(EXIT_CANNOT_ANALYZE)
+    finally:
+        if profiler:
+            profiler.disable()
 
 
 @app.command()

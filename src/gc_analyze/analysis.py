@@ -12,6 +12,7 @@ from statistics import mean, median
 from typing import Literal
 
 from .changes import find_pause_changes
+from .events import OLD_AFTER_ABOVE_CAPACITY
 from .models import (
     GC_KINDS,
     CMSMetrics,
@@ -402,7 +403,10 @@ def find_floor_step(
     earlier = sorted(f.value_kb for f in floors[:1])  # floors before ``index``, kept sorted
     for index in range(1, len(floors)):
         before, after = floors[index - 1], floors[index]
-        baseline = median(earlier)  # already sorted: linear, not a fresh sort of the prefix
+        mid = len(earlier) // 2
+        baseline = (
+            float(earlier[mid]) if len(earlier) % 2 else (earlier[mid - 1] + earlier[mid]) / 2.0
+        )
         insort(earlier, after.value_kb)
         rise = after.value_kb - before.value_kb
         if after.value_kb < thresholds.floor_step_factor * baseline or rise <= best_rise:
@@ -416,12 +420,31 @@ def find_floor_step(
     return best
 
 
-def _assessable(floor_events: list[GCEvent], thresholds: DiagnosticThresholds) -> bool:
+def _has_middle_third(floor_events: list[GCEvent]) -> bool:
+    if len(floor_events) < 2:
+        return False
+    first = floor_events[0].timestamp
+    span = (floor_events[-1].timestamp - first).total_seconds()
+    if span <= 0:
+        return False
+    return any(
+        span / 3 <= (e.timestamp - first).total_seconds() <= span * 2 / 3 for e in floor_events
+    )
+
+
+def _assessable(
+    floor_events: list[GCEvent], thresholds: DiagnosticThresholds, *, min_count: int | None = None
+) -> bool:
     floor_events = [e for e in floor_events if not _in_warmup(e, thresholds)]
-    if len(floor_events) < thresholds.min_floor_count:
+    required = (
+        thresholds.min_floor_count
+        if min_count is None
+        else max(min_count, thresholds.min_floor_count)
+    )
+    if len(floor_events) < required:
         return False
     span = (floor_events[-1].timestamp - floor_events[0].timestamp).total_seconds() / 3600
-    return span >= thresholds.min_floor_span_hours
+    return span >= thresholds.min_floor_span_hours and _has_middle_third(floor_events)
 
 
 CMS_CYCLE_FLOOR = "after a CMS cycle"
@@ -603,9 +626,14 @@ def compute_floor_trend(
         "post-Mixed heap occupancy",
     )
     available = [measurement for measurement in preferred if measurement in groups]
+    # Prefer a measurement with enough samples to confirm a trend (>= 5, spanning >= 1 h with
+    # middle-third coverage) before falling back to one with only 3-4 samples.
     measurement = next(
-        (kind for kind in available if _assessable(groups[kind], thresholds)),
-        available[0] if available else "",
+        (kind for kind in available if _assessable(groups[kind], thresholds, min_count=5)),
+        next(
+            (kind for kind in available if _assessable(groups[kind], thresholds)),
+            available[0] if available else "",
+        ),
     )
     metric: Literal["old", "heap"] = "old" if measurement.startswith("old-generation") else "heap"
     old_totals = [event.old_total_kb for event in groups.get(measurement, []) if event.old_total_kb]
@@ -715,9 +743,8 @@ def compute_floor_trend(
     trend.slope_mb_per_hour = slope
     trend.p_value = p_value
     trend.growth_mb = slope * trend.span_hours
-    trend.slope_low_mb_per_hour, trend.slope_high_mb_per_hour = sen_slope_interval(
-        slopes, mann_kendall_variance(ys)
-    )
+    raw_slope_low, raw_slope_high = sen_slope_interval(slopes, mann_kendall_variance(ys))
+    trend.slope_low_mb_per_hour, trend.slope_high_mb_per_hour = raw_slope_low, raw_slope_high
     if capacity:
         trend.slope_pct_per_hour = slope * 1024 / capacity * 100
         trend.growth_pct_of_capacity = trend.growth_mb * 1024 / capacity * 100
@@ -729,18 +756,22 @@ def compute_floor_trend(
     material = abs(trend.growth_mb) >= minimum
     significant = len(sample) >= 5 and p_value < thresholds.trend_p_value
     _retention_pattern(trend, xs, ys, material, significant, minimum)
-    if trend.direction == "growing" and capacity and measurement == "post-Full-GC heap occupancy":
-        full_gcs = groups[measurement]
-        forecasts = {"max heap": _hours_until_full(xs, ys, capacity / 1024)}
-        old_after = {event.timestamp: event.old_after_kb for event in full_gcs}
-        old_kb = [
-            value for floor in sample if (value := old_after.get(floor.timestamp)) is not None
-        ]
-        old_limit = None if is_g1 else _old_generation_limit_kb(full_gcs, capacity, initial_heap_kb)
-        if old_limit and len(old_kb) == len(sample):
-            forecasts["old generation"] = _hours_until_full(
-                xs, [value / 1024 for value in old_kb], old_limit / 1024
+    if trend.direction == "growing" and capacity and measurement in preferred:
+        primary_limit = "old generation" if metric == "old" else "max heap"
+        forecasts: dict[str, tuple[float, float | None] | None] = {
+            primary_limit: _hours_until_full_from_slope(
+                ys, capacity / 1024, slope, raw_slope_low, raw_slope_high
             )
+        }
+        if measurement == "post-Full-GC heap occupancy" and not is_g1:
+            full_gcs = [e for e in groups[measurement] if not _in_warmup(e, thresholds)]
+            sampled_full_gcs = even_sample(full_gcs)
+            old_kb = [e.old_after_kb for e in sampled_full_gcs if e.old_after_kb is not None]
+            old_limit = _old_generation_limit_kb(groups[measurement], capacity, initial_heap_kb)
+            if old_limit and len(old_kb) == len(sample):
+                forecasts["old generation"] = _hours_until_full(
+                    xs, [value / 1024 for value in old_kb], old_limit / 1024
+                )
         # Observed saturation remains actionable even when extrapolation is unsafe.
         known = {
             limit: hours
@@ -776,6 +807,16 @@ def _old_generation_limit_kb(
     return max(old_total, max_heap_kb - young_total) if young_total else None
 
 
+def _hours_until_full_from_slope(
+    used_mb: list[float], limit_mb: float, slope: float, low: float, high: float
+) -> tuple[float, float | None] | None:
+    """Soonest and latest hours until use reaches the limit, given an existing slope + CI."""
+    if slope <= 0:
+        return None
+    remaining_mb = max(0.0, limit_mb - median(used_mb[-3:]))
+    return remaining_mb / max(slope, high), remaining_mb / low if low > 0 else None
+
+
 def _hours_until_full(
     hours: list[float], used_mb: list[float], limit_mb: float
 ) -> tuple[float, float | None] | None:
@@ -785,8 +826,7 @@ def _hours_until_full(
     if slope <= 0:
         return None
     low, high = sen_slope_interval(slopes, mann_kendall_variance(used_mb))
-    remaining_mb = max(0.0, limit_mb - median(used_mb[-3:]))
-    return remaining_mb / max(slope, high), remaining_mb / low if low > 0 else None
+    return _hours_until_full_from_slope(used_mb, limit_mb, slope, low, high)
 
 
 # The window is cut into this many slices for the upper bound on the live set
@@ -938,7 +978,8 @@ def describe_trend_numbers(trend: FloorTrend) -> str:
         return ""
     if trend.p_value is None:
         rate = format_mb_per_hour(trend.slope_mb_per_hour)
-        return f"{rate}, inference withheld due to {trend.forecast_limit}"
+        reason = trend.forecast_limit or "correlated trend residuals"
+        return f"{rate}, inference withheld due to {reason}"
     growth = (
         f"{trend.growth_pct_of_capacity:+.1f}% of capacity"
         if trend.growth_pct_of_capacity is not None
@@ -957,7 +998,11 @@ def assess_leak(summary: GCSummary, thresholds: DiagnosticThresholds) -> LeakVer
     bound = summary.live_set_bound
     floors = trend.trend_floors
     evidence: list[str] = []
-    what = trend.measurement.capitalize() or "Post-GC occupancy"
+    what = (
+        trend.measurement[0].upper() + trend.measurement[1:]
+        if trend.measurement
+        else "Post-GC occupancy"
+    )
 
     def bound_line() -> str:
         capacity = summary.heap.max_heap_kb if summary.heap.max_heap_known else None
@@ -1066,6 +1111,9 @@ def analyze_metaspace(
     ]
     if not metaspace_events and not metadata_full_gcs:
         return None
+    # Measure growth within the latest JVM run so restarts do not compare two different JVMs.
+    latest_run = max((e.segment for e in metaspace_events), default=1)
+    latest_meta = [e for e in metaspace_events if e.segment == latest_run]
     used = [e.metaspace_after_kb or 0 for e in metaspace_events]
     limit_kb = max_metaspace_bytes // 1024 if max_metaspace_bytes else None
     used_percentages = [value / limit_kb * 100 for value in used] if limit_kb else []
@@ -1073,10 +1121,10 @@ def analyze_metaspace(
     def past_warmup(event: GCEvent) -> bool:
         if event.uptime_seconds is not None:
             return event.uptime_seconds >= warmup_seconds
-        elapsed = (event.timestamp - metaspace_events[0].timestamp).total_seconds()
+        elapsed = (event.timestamp - latest_meta[0].timestamp).total_seconds()
         return elapsed >= warmup_seconds
 
-    steady = [e.metaspace_after_kb or 0 for e in metaspace_events if past_warmup(e)]
+    steady = [e.metaspace_after_kb or 0 for e in latest_meta if past_warmup(e)]
     growth_measured = len(steady) >= 2
     growth_kb = steady[-1] - steady[0] if growth_measured else 0
 
@@ -1156,7 +1204,17 @@ def calculate_g1_metrics(
     starts = [e for e in events if e.concurrent_start]
     capacities = max_heap_by_segment or {}
 
+    exceeded_runs: set[int] = set()
+    for event in events:
+        if not event.has_heap_data:
+            continue
+        cap = capacities.get(event.segment) if len(capacities) > 1 else heap.max_heap_kb
+        if cap and max(event.heap_before_kb, event.heap_after_kb) > cap:
+            exceeded_runs.add(event.segment)
+
     def capacity_for(event: GCEvent) -> int | None:
+        if event.segment in exceeded_runs or (len(capacities) <= 1 and heap.exceeds_max_heap):
+            return None
         return heap.max_heap_kb or capacities.get(event.segment)
 
     start_pcts = [
@@ -1551,6 +1609,23 @@ def compute_concurrent_stats(
         return None
     total = sum(r.seconds for r in concurrent)
     label = Counter(r.label for r in concurrent).most_common(1)[0][0]
+    # CMS logs Mark and Sweep as two separate phase records per cycle; pair them so cycles
+    # are counted once instead of twice.
+    if any(r.phase in ("mark", "sweep") for r in concurrent):
+        cycle_durations: list[float] = []
+        open_mark = False
+        for record in concurrent:
+            if record.phase == "sweep" and open_mark and cycle_durations:
+                cycle_durations[-1] += record.seconds
+                open_mark = False
+            else:
+                cycle_durations.append(record.seconds)
+                open_mark = record.phase == "mark"
+        cycle_count = len(cycle_durations)
+        longest = max(cycle_durations)
+    else:
+        cycle_count = len(concurrent)
+        longest = max(r.seconds for r in concurrent)
     first, last = concurrent[0], concurrent[-1]
     span: float | None = None
     for wall_clock in (True, False):
@@ -1560,13 +1635,13 @@ def compute_concurrent_stats(
             break
     return ConcurrentStats(
         label=label,
-        cycles=len(concurrent),
+        cycles=cycle_count,
         total_seconds=total,
         share_percentage=min(100.0, seconds_in_span / runtime_seconds * 100)
         if runtime_seconds
         else None,
-        average_seconds=total / len(concurrent),
-        longest_seconds=max(r.seconds for r in concurrent),
+        average_seconds=total / cycle_count,
+        longest_seconds=longest,
         first_when=first.when,
         last_when=last.when,
         span_seconds=span,
@@ -1619,8 +1694,6 @@ NON_GC_SAFEPOINT_OPERATIONS = frozenset(
         "BulkRevokeBias",
         "EnableBiasedLocking",
         "Cleanup",
-        "HeapDumper",
-        "GC_HeapInspection",
         "RedefineClasses",
         "RetransformClasses",
         "ICBufferFull",
@@ -1634,12 +1707,17 @@ NON_GC_SAFEPOINT_OPERATIONS = frozenset(
         "Halt",
     }
 )
+# VM operations that may trigger an explicit Full GC (e.g. live heap dump / inspection);
+# match against overlapping GC pauses first, and classify as non-GC only when no GC ran.
+MAYBE_GC_SAFEPOINT_OPERATIONS = frozenset({"HeapDumper", "GC_HeapInspection"})
 
 
 def compute_safepoint_stats(
     records: list[SideRecord],
     events: list[GCEvent] | None = None,
     thresholds: DiagnosticThresholds | None = None,
+    *,
+    empty_window_covered: bool = False,
 ) -> SafepointStats | None:
     """Keep the logged elapsed and phase times, and classify independently of thresholds."""
     stops = [record for record in records if record.kind == "safepoint"]
@@ -1713,13 +1791,20 @@ def compute_safepoint_stats(
                 break
         if matched:
             stats.gc_count += 1
-        elif placed:
+        elif (
+            placed
+            or record.operation in MAYBE_GC_SAFEPOINT_OPERATIONS
+            or (
+                empty_window_covered
+                and (record.timestamp is not None or record.uptime_seconds is not None)
+            )
+        ):
             # Placed in time against the run's GC pauses with no overlap: a non-GC stop
             # (covers Java 8, JDK 9-12 without operation names, and uncatalogued VM ops).
             non_gc.append(record)
         else:
             stats.unmatched_count += 1
-    stats.non_gc_count = len(non_gc)
+    stats.non_gc_count = None if stats.unmatched_count == len(stops) else len(non_gc)
     stats.non_gc_total_seconds = sum(record.seconds for record in non_gc)
     if non_gc:
         worst = max(non_gc, key=lambda record: record.seconds)
@@ -1871,6 +1956,7 @@ def find_top_pauses(
     max_heap_by_segment: dict[int, int | None],
     g1: bool,
     top_n: int = TOP_PAUSES,
+    exceeded_segments: set[int] | None = None,
 ) -> list[TopPause]:
     """The ``top_n`` longest pauses (``events`` in time order; ties keep that order).
 
@@ -1878,10 +1964,13 @@ def find_top_pauses(
     against ``old_pct_capacity_kb`` when the summary fixes one, else the event's own
     old-generation capacity.
     """
+    exceeded = exceeded_segments or set()
     top: list[TopPause] = []
     for event in heapq.nlargest(top_n, events, key=lambda e: e.pause_time_seconds):
         old_pct: float | None
-        if g1 and len(max_heap_by_segment) > 1:
+        if g1 and event.segment in exceeded:
+            old_pct = None
+        elif g1 and len(max_heap_by_segment) > 1:
             capacity = max_heap_by_segment.get(event.segment)
             old_pct = (
                 event.old_after_kb / capacity * 100
@@ -1926,6 +2015,8 @@ def find_pause_clustering(
     from the typical one; None otherwise.
     """
     if len(events) < 2:
+        return None
+    if len({event.segment for event in events}) > 1 and not all(e.wall_clock for e in events):
         return None
     total_span = (events[-1].timestamp - events[0].timestamp).total_seconds()
     if total_span < window_s * 2:
@@ -1984,11 +2075,25 @@ def find_run_heap_peaks(
 def attach_pause_details(summary: GCSummary, events: list[GCEvent]) -> None:
     """Fill the summary's per-pause figures from the analysed pauses."""
     ordered = sorted(events, key=lambda e: e.timestamp)
+    exceeded_segments = {
+        event.segment
+        for event in ordered
+        if event.has_heap_data
+        and (
+            cap := (
+                summary.max_heap_by_segment.get(event.segment)
+                if len(summary.max_heap_by_segment) > 1
+                else (summary.heap.max_heap_kb if summary.heap.max_heap_known else None)
+            )
+        )
+        and max(event.heap_before_kb, event.heap_after_kb) > cap
+    }
     summary.top_pauses = find_top_pauses(
         ordered,
         old_pct_capacity_kb=summary.old_pct_capacity_kb,
         max_heap_by_segment=summary.max_heap_by_segment,
         g1=summary.is_g1,
+        exceeded_segments=exceeded_segments,
     )
     summary.pause_clustering = find_pause_clustering(ordered)
     summary.run_heap_peaks = find_run_heap_peaks(ordered, summary.max_heap_by_segment)
@@ -2224,15 +2329,23 @@ def build_comprehensive_summary(
     capacities = max_heap_by_segment or {}
     per_run = len(capacities) > 1
     heap = compute_heap_stats(events, max_heap_kb, max_heap_source)
+    exceeded_runs: set[int] = set()
     if per_run:
         heap.max_heap_kb = None
         heap.max_heap_known = False
         heap.max_heap_source = "see JVM runs"
-        heap.exceeds_max_heap = any(
-            (capacity := capacities.get(event.segment)) is not None
-            and max(event.heap_before_kb, event.heap_after_kb) > capacity
-            for event in events
-        )
+        for event in events:
+            if not event.has_heap_data:
+                continue
+            capacity = capacities.get(event.segment)
+            if capacity is not None and max(event.heap_before_kb, event.heap_after_kb) > capacity:
+                exceeded_runs.add(event.segment)
+        heap.exceeds_max_heap = bool(exceeded_runs)
+    elif heap.exceeds_max_heap:
+        exceeded_runs = {event.segment for event in events}
+    timeline_capacities = {
+        run: (None if run in exceeded_runs else cap) for run, cap in capacities.items()
+    }
     timeline: list[TimelineBucket] = []
     timeline_bucket_seconds = 0.0
     if origin is not None and runtime_seconds > 0 and pause_spans:
@@ -2241,8 +2354,8 @@ def build_comprehensive_summary(
             event_starts,
             pause_spans,
             origin,
-            heap.max_heap_kb,
-            heap_by_segment=capacities if per_run else None,
+            None if heap.exceeds_max_heap else heap.max_heap_kb,
+            heap_by_segment=timeline_capacities if per_run else None,
             bounds=(merged_run_spans[0][0], merged_run_spans[-1][1]),
             observed_spans=merged_run_spans,
         )
@@ -2251,7 +2364,9 @@ def build_comprehensive_summary(
     # the sized old generation for generational collectors; for G1, which has no fixed old
     # generation, the max heap (or the committed heap when the max is unknown).
     is_g1 = "G1" in gc_type
-    old_capacity_kb = heap.max_heap_kb if is_g1 and heap.max_heap_known else None
+    old_capacity_kb = (
+        heap.max_heap_kb if is_g1 and heap.max_heap_known and not heap.exceeds_max_heap else None
+    )
     if old_capacity_kb:
         old_pct_basis = "max heap"
     else:
@@ -2262,6 +2377,10 @@ def build_comprehensive_summary(
         )
 
     def old_pct(event: GCEvent) -> float | None:
+        if OLD_AFTER_ABOVE_CAPACITY in event.data_inconsistencies:
+            return None
+        if is_g1 and event.segment in exceeded_runs:
+            return None
         if is_g1 and per_run:
             capacity = capacities.get(event.segment)
             return (
@@ -2381,7 +2500,9 @@ def build_comprehensive_summary(
     promotions = [
         e.promoted_kb if e.promoted_kb is not None else max(0, e.old_after_kb - e.old_before_kb)
         for e in by_kind["Young"]
-        if e.old_before_kb is not None and e.old_after_kb is not None
+        if e.old_before_kb is not None
+        and e.old_after_kb is not None
+        and OLD_AFTER_ABOVE_CAPACITY not in e.data_inconsistencies
     ]
     total_promoted_kb = sum(promotions)
     alloc_rate, alloc_basis, running_seconds = _ordered_allocation_rate(
@@ -2635,7 +2756,12 @@ def build_comprehensive_summary(
     summary.concurrent_stats = compute_concurrent_stats(
         concurrent_records, runtime_seconds, concurrent_seconds_in_span
     )
-    summary.safepoint_stats = compute_safepoint_stats(side_records or [], events, thresholds)
+    summary.safepoint_stats = compute_safepoint_stats(
+        side_records or [],
+        events,
+        thresholds,
+        empty_window_covered=not events and bool(observed_bounds),
+    )
     summary.environment = environment
     summary.health_warnings, summary.data_notes = build_health_warnings(summary, thresholds)
     summary.warnings = [warning.line for warning in summary.health_warnings]

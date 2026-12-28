@@ -39,14 +39,31 @@ Qt and Qt for Python (PySide6, shiboken6), version {qt_version}
 """
 
 
+def _is_license_file(file_parts: tuple[str, ...], name: str, suffix: str) -> bool:
+    if suffix in {".py", ".pyc", ".pyd", ".so", ".dll"}:
+        return False
+    upper_parts = tuple(part.upper() for part in file_parts)
+    if any(part.endswith(".DIST-INFO") for part in upper_parts) and "LICENSES" in upper_parts:
+        return True
+    upper_name = name.upper()
+    return any(token in upper_name for token in LICENSE_NAMES)
+
+
 def license_texts(package: Distribution) -> list[str]:
-    """The license files the package installed."""
-    paths = [
-        Path(str(package.locate_file(file)))
-        for file in package.files or []
-        if file.name.upper().startswith(LICENSE_NAMES) and file.suffix not in {".py", ".pyc"}
-    ]
-    return [path.read_text(encoding="utf-8", errors="replace").strip() for path in paths]
+    """Deduplicated license files the package installed (including PEP 639 dist-info/licenses)."""
+    texts: list[str] = []
+    seen: set[str] = set()
+    for file in package.files or []:
+        if not _is_license_file(file.parts, file.name, file.suffix):
+            continue
+        path = Path(str(package.locate_file(file)))
+        if not path.is_file():
+            continue
+        content = path.read_text(encoding="utf-8", errors="replace").strip()
+        if content and content not in seen:
+            seen.add(content)
+            texts.append(content)
+    return texts
 
 
 def python_license() -> str:

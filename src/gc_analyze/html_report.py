@@ -15,7 +15,7 @@ from pathlib import Path
 
 from . import __version__
 from .chart import chart_unavailable_reason, kind_class, mark, timeline_svg
-from .findings import Status, overall_status
+from .findings import Status, report_status
 from .gui.choices import DARK, LIGHT, Theme
 from .markdown import evenly_spaced_rows
 from .models import GC_KINDS, Finding
@@ -117,12 +117,25 @@ def _style() -> str:
     )
 
 
+def _format_plain_segment(segment: str) -> str:
+    escaped = escape(segment)
+    return JVM_FLAG.sub(lambda found: f"<code>{found[0]}</code>", escaped)
+
+
 def _text(value: str, clean: CleanText) -> str:
     """Escaped text with line breaks kept and documentation addresses made clickable."""
-    text = escape(clean(value))
-    linked = WEB_ADDRESS.sub(lambda found: f'<a href="{found[0]}">{found[0]}</a>', text)
-    linked = JVM_FLAG.sub(lambda found: f"<code>{found[0]}</code>", linked)  # never split a flag
-    return linked.replace("\n", "<br>")
+    raw = clean(value)
+    parts: list[str] = []
+    pos = 0
+    for match in WEB_ADDRESS.finditer(raw):
+        if match.start() > pos:
+            parts.append(_format_plain_segment(raw[pos : match.start()]))
+        url = escape(match.group(0), quote=True)
+        parts.append(f'<a href="{url}">{url}</a>')
+        pos = match.end()
+    if pos < len(raw):
+        parts.append(_format_plain_segment(raw[pos:]))
+    return "".join(parts).replace("\n", "<br>")
 
 
 def _pairs(rows: list[tuple[str, str]], clean: CleanText) -> str:
@@ -177,18 +190,21 @@ def _legend(result: AnalysisResult) -> str:
             f'd="{path}"/></svg>{label}</span>'
         )
 
-    entries = [entry("heap", "M1 9L8 3V9L16 3", "Heap before and after each pause")]
-    if any(result.summary.max_heap_by_segment.values()):
-        entries.append(entry("max-heap", "M0 6H18", "Max heap"))
-    counts = {kind: sum(event.gc_kind == kind for event in result.events) for kind in GC_KINDS}
-    entries += [
-        entry(kind_class(kind), mark(kind, 9, 6), f"{kind} ({count:,})")
-        for kind, count in counts.items()
-        if count
-    ]
-    if counts["Full"]:
-        entries.append(entry("full-gc", "M9 0V12", "Start of a Full GC"))
+    entries: list[str] = []
+    has_heap = result.summary.heap.events_with_heap_data > 0
     shown = {event.segment for event in result.events}
+    if has_heap:
+        entries.append(entry("heap", "M1 9L8 3V9L16 3", "Heap before and after each pause"))
+        if any(result.summary.max_heap_by_segment.get(run) for run in shown):
+            entries.append(entry("max-heap", "M0 6H18", "Max heap"))
+    counts = result.summary.counts_by_kind
+    entries += [
+        entry(kind_class(kind), mark(kind, 9, 6), f"{kind} ({counts[kind]:,})")
+        for kind in GC_KINDS
+        if counts.get(kind)
+    ]
+    if counts.get("Full"):
+        entries.append(entry("full-gc", "M9 0V12", "Start of a Full GC"))
     if any(r.gap_seconds is not None and {r.previous_run, r.run} <= shown for r in result.restarts):
         entries.append(entry("restart", "M9 0V12", "JVM restart (gap in the log shaded)"))
     return f'<div class="legend">{"".join(entries)}</div>'
@@ -219,15 +235,20 @@ def log_name_cleaner(paths: list[Path], *, hide_log_names: bool) -> CleanText:
     short_replacements: dict[str, str] = {}
     for number, path in enumerate(paths, start=1):
         shown = f"log {number}" if hide_log_names else path.name
-        full_replacements[str(path)] = shown
+        full_str = str(path)
+        if full_str != path.name:
+            full_replacements[full_str] = shown
         if hide_log_names:
-            if "." in path.name or len(path.name) > 4:
-                name_replacements[path.name] = shown
+            if "." in path.name:
+                name_replacements.setdefault(path.name, shown)
             else:
-                # Short extensionless names like "gc" or "log" only match in filename slots
-                # (exact cell, sample prefix "gc:L12", or comma-separated file lists).
-                short_replacements[path.name] = shown
+                # Extensionless names ("gc", "log", "pause", "1") only match in filename slots
+                # (exact cell, sample prefix "gc:L12", or comma-separated file lists) so they
+                # never corrupt English prose, JVM flags, URLs, or numbers.
+                short_replacements.setdefault(path.name, shown)
     all_replacements = {**short_replacements, **name_replacements, **full_replacements}
+    if not all_replacements:
+        return lambda text: text
     parts = [re.escape(key) for key in sorted(full_replacements, key=len, reverse=True)]
     parts.extend(
         rf"(?<![A-Za-z0-9_.-]){re.escape(key)}(?![A-Za-z0-9_.-])"
@@ -280,7 +301,7 @@ def render_html(
         [loaded.path for loaded in result.files], hide_log_names=hide_log_names
     )
     by_id = {section.id: section for section in sections}
-    status = overall_status(findings)
+    status = report_status(findings, result.coverage.unparsed_percentage)
     logs = ", ".join(_text(str(loaded.path), clean) for loaded in result.files)
     stamp = (generated or datetime.now(UTC)).isoformat(timespec="seconds")
     warning = (

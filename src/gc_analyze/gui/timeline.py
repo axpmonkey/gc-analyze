@@ -21,7 +21,7 @@ from ..analysis import format_duration, format_size_kb, format_time, window_name
 from ..models import GCEvent
 from ..restarts import describe_restart
 from .choices import CYCLES_KEY, FULL_GC_KEY, PAUSE_SYMBOLS, RESTART_KEY, Theme
-from .series import FloatArray, Panel, PlotSeries, TimelineData, paused_share
+from .series import FloatArray, Panel, PlotSeries, TimelineData, downsample_peak, paused_share
 
 PANEL_TITLES: dict[Panel, str] = {
     "heap": "Heap (GiB)",
@@ -42,17 +42,30 @@ TIME_STEPS_SECONDS: tuple[float, ...] = (
 )
 
 
-def format_uptime(seconds: float) -> str:
-    """'0.250s', '45s', '12m 05s', '3h 20m', '2d 04h'."""
+def format_uptime(seconds: float, spacing: float | None = None) -> str:
+    """'0.25s', '45s', '12m 05s', '3h 20m', '2d 04h' (keeps finer units when zoomed in)."""
     if seconds < 0:
         return ""
+    if spacing is not None and spacing < 1.0:
+        if seconds < 60:
+            return f"{seconds:.3f}".rstrip("0").rstrip(".") + "s"
+        whole = int(seconds)
+        frac = f"{seconds - whole:.3f}".lstrip("0").rstrip("0")
+        sec_part = f"{whole % 60:02d}{frac}s"
+        if whole < 3600:
+            return f"{whole // 60}m {sec_part}"
+        return f"{whole // 3600}h {whole % 3600 // 60:02d}m {sec_part}"
     if seconds < 60:
         return f"{seconds:.3f}".rstrip("0").rstrip(".") + "s"
     whole = round(seconds)
     if whole < 3600:
         return f"{whole // 60}m {whole % 60:02d}s"
     if whole < 86400:
+        if spacing is not None and spacing < 60:
+            return f"{whole // 3600}h {whole % 3600 // 60:02d}m {whole % 60:02d}s"
         return f"{whole // 3600}h {whole % 3600 // 60:02d}m"
+    if spacing is not None and spacing < 3600:
+        return f"{whole // 86400}d {whole % 86400 // 3600:02d}h {whole % 3600 // 60:02d}m"
     return f"{whole // 86400}d {whole % 86400 // 3600:02d}h"
 
 
@@ -75,7 +88,21 @@ class UptimeAxis(pg.AxisItem):
 
     @override
     def tickStrings(self, values: list[float], scale: float, spacing: float) -> list[str]:
-        return [format_uptime(value) for value in values]
+        return [format_uptime(value, spacing) for value in values]
+
+
+class LocalDateAxis(pg.DateAxisItem):
+    """DateAxisItem that adjusts tick labels across DST transitions in the log."""
+
+    def __init__(self, data: TimelineData, **kwargs: Any) -> None:
+        super().__init__(orientation="bottom", utcOffset=-data.utc_offset_seconds, **kwargs)
+        self._data = data
+
+    @override
+    def tickStrings(self, values: list[float], scale: float, spacing: float) -> list[str]:
+        base = self._data.utc_offset_seconds
+        adjusted = [value + (self._data.utc_offset_at(value) - base) for value in values]
+        return list(super().tickStrings(adjusted, scale, spacing))
 
 
 class SizeAxis(pg.AxisItem):
@@ -86,6 +113,7 @@ class SizeAxis(pg.AxisItem):
         self, minVal: float, maxVal: float, size: float, stdTicks: object
     ) -> list[tuple[float, list[float]]]:
         room = max(2.0, size / 22)
+        visible: list[float] = []
         for digits in ((1, 2, 5), (1,)):
             ticks = [
                 float(np.log10(digit) + decade)
@@ -95,6 +123,15 @@ class SizeAxis(pg.AxisItem):
             visible = [tick for tick in ticks if minVal <= tick <= maxVal]
             if len(visible) <= room:
                 break
+        if len(visible) < 2 and maxVal > minVal:
+            fine = [
+                float(np.log10(digit) + decade)
+                for decade in range(int(np.floor(minVal)), int(np.ceil(maxVal)) + 1)
+                for digit in range(1, 10)
+            ]
+            visible = [tick for tick in fine if minVal <= tick <= maxVal]
+        if len(visible) < 2 and maxVal > minVal:
+            visible = [float(tick) for tick in np.linspace(minVal, maxVal, 3)]
         return [(1.0, visible)]
 
     @override
@@ -163,6 +200,7 @@ class Timeline(QWidget):
         self.theme = theme
         self.plots: dict[Panel, Any] = {}
         self.items: dict[str, list[Any]] = {}
+        self._line_items: dict[str, tuple[PlotSeries, Any]] = {}
         self.crosshairs: dict[Panel, Any] = {}
         self._shown: frozenset[str] = frozenset()
         self._log_pauses = False
@@ -181,7 +219,7 @@ class Timeline(QWidget):
         for plot in self.plots.values():
             plot.setParent(None)
             plot.deleteLater()
-        self.plots, self.items, self.crosshairs = {}, {}, {}
+        self.plots, self.items, self._line_items, self.crosshairs = {}, {}, {}, {}
         if data is None:
             return
         for panel in PANEL_TITLES:
@@ -207,12 +245,14 @@ class Timeline(QWidget):
             self.set_visible_range(*window)
 
     def _add_panel(self, panel: Panel, data: TimelineData) -> None:
-        axis = (
-            # pyqtgraph counts the offset like JavaScript does: seconds to add to get UTC
-            pg.DateAxisItem(orientation="bottom", utcOffset=-data.utc_offset_seconds)
-            if data.wall_clock
-            else UptimeAxis(orientation="bottom")
-        )
+        if data.wall_clock:
+            axis: Any = (
+                LocalDateAxis(data)
+                if data.offset_times.size > 1
+                else pg.DateAxisItem(orientation="bottom", utcOffset=-data.utc_offset_seconds)
+            )
+        else:
+            axis = UptimeAxis(orientation="bottom")
         plot: Any = pg.PlotWidget(
             self._splitter, axisItems={"bottom": axis, "left": SizeAxis("left")}
         )
@@ -274,14 +314,16 @@ class Timeline(QWidget):
             dashed = series.key in ("heap_max", "floor_trend")
             style = Qt.PenStyle.DashLine if dashed else Qt.PenStyle.SolidLine
             width = 2 if dashed else 1
+            if dashed:
+                dx, dy = series.x, series.y
+            else:
+                dx, dy = downsample_peak(series.x, series.y)
             item = pg.PlotDataItem(
-                series.x, series.y, pen=pg.mkPen(color, width=width, style=style), connect="finite"
+                dx, dy, pen=pg.mkPen(color, width=width, style=style), connect="finite"
             )
+            if not dashed:
+                self._line_items[series.key] = (series, item)
         plot.addItem(item)
-        if series.style == "line" and series.key not in ("heap_max", "floor_trend"):
-            # Only once the item is in its plot: pyqtgraph clips against the view it belongs to
-            item.setDownsampling(auto=True, method="peak")
-            item.setClipToView(True)
         return item
 
     def _add_marks(self, key: str, starts: FloatArray, ends: FloatArray, alpha: int) -> None:
@@ -406,11 +448,21 @@ class Timeline(QWidget):
             crosshair.setVisible(True)
         self.pause_described.emit(self.describe_event(event))
 
+    def _refresh_lines(self, low: float, high: float) -> None:
+        """Update visible line curves with NaN-safe, tail-preserving peak downsampling."""
+        for key, (series, item) in self._line_items.items():
+            if key not in self._shown:
+                continue
+            sx, sy = visible_slice(series, low, high)
+            dx, dy = downsample_peak(sx, sy)
+            item.setData(dx, dy, connect="finite")
+
     def _fit_heights(self) -> None:
         """Scale each panel to what is visible in it; linear panels always start at zero."""
         if self.data is None:
             return
         low, high = self.visible_range()
+        self._refresh_lines(low, high)
         share_top = self._draw_share(self.data, low, high)
         for panel, plot in self.plots.items():
             if panel == "share":
@@ -501,11 +553,23 @@ class Timeline(QWidget):
         return "  ·  ".join(parts)
 
 
+def visible_slice(series: PlotSeries, low: float, high: float) -> tuple[FloatArray, FloatArray]:
+    """Slice of ``series`` covering ``[low, high]`` (with neighbors for lines)."""
+    x, y = series.x, series.y
+    if not x.size:
+        return x, y
+    if x.size > 1 and not bool(np.all(np.diff(x) >= 0)):
+        # Overlapping JVM runs are grouped per run, so x restarts at each run boundary.
+        mask = ((x >= low) & (x <= high)) | ~np.isfinite(y)
+        return x[mask], y[mask]
+    first = int(np.searchsorted(x, low, side="left"))
+    last = int(np.searchsorted(x, high, side="right"))
+    if series.style == "line":
+        first, last = max(0, first - 1), min(x.size, last + 1)
+    return x[first:last], y[first:last]
+
+
 def visible_values(series: PlotSeries, low: float, high: float) -> FloatArray:
     """Finite values between the two times, with the neighbors a line is drawn from."""
-    first = int(np.searchsorted(series.x, low, side="left"))
-    last = int(np.searchsorted(series.x, high, side="right"))
-    if series.style == "line":
-        first, last = max(0, first - 1), last + 1
-    values = series.y[first:last]
+    _, values = visible_slice(series, low, high)
     return values[np.isfinite(values)]

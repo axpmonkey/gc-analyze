@@ -31,7 +31,7 @@ from .analysis import (
     window_name,
 )
 from .coverage import build_unparsed_warning
-from .findings import build_diagnosis, build_findings, overall_status
+from .findings import build_diagnosis, build_findings, report_status
 from .models import (
     GC_KINDS,
     CandidateCoverage,
@@ -76,6 +76,9 @@ class Section:
     rows: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
     headers: list[str] = field(default_factory=list[str])
     table_rows: list[list[str]] = field(default_factory=list[list[str]])
+    # Original row count when table_rows was pre-sampled (e.g. build_floor_table), so --brief
+    # reports the true total instead of the pre-sampled cap.
+    total_rows: int | None = None
     # One number per table row for ranking rows without reading their display text
     # (the timeline: share of the slice the application was paused)
     row_weights: list[float] = field(default_factory=list[float])
@@ -142,9 +145,14 @@ def sanitize_text(text: str) -> str:
 
 
 def build_parsing_coverage_rows(
-    coverage: CandidateCoverage, usable_events: int, events_without_heap: int
+    coverage: CandidateCoverage,
+    usable_events: int,
+    events_without_heap: int,
+    *,
+    filtered: bool = False,
 ) -> list[tuple[str, str]]:
     """What was read, parsed, folded into multi-line records, and not understood."""
+    events_label = "Pause events (in analyzed window)" if filtered else "Pause events"
     rows = [
         ("Total log lines", str(coverage.total_lines)),
         ("GC event lines found", str(coverage.candidate_lines)),
@@ -154,7 +162,7 @@ def build_parsing_coverage_rows(
             f"{coverage.unparsed_candidate_lines} ({coverage.unparsed_percentage:.1f}%)",
         ),
         ("Continuation lines (multi-line records)", str(coverage.continuation_lines)),
-        ("Pause events", str(usable_events)),
+        (events_label, str(usable_events)),
         ("Pauses without heap sizes", str(events_without_heap)),
     ]
     if coverage.truncated_final_record:
@@ -274,8 +282,23 @@ def _overhead_text(summary: GCSummary) -> str:
     return f"{summary.gc_overhead_pct:.2f}% ({_interpret_gc_overhead(summary)})"
 
 
-def _fullest_cleaned_floor(summary: GCSummary) -> str | None:
+def _fullest_cleaned_floor(summary: GCSummary, events: list[GCEvent] | None = None) -> str | None:
     """Highest occupancy right after a collection that cleans the old generation."""
+    if events and summary.jvm_run_count > 1:
+        candidates: list[tuple[float, GCEvent]] = []
+        for event in events:
+            if event.gc_kind != "Full" or not event.has_heap_data:
+                continue
+            cap = summary.max_heap_by_segment.get(event.segment)
+            if cap and event.heap_after_kb <= cap:
+                candidates.append((event.heap_after_kb / cap * 100, event))
+        if candidates:
+            pct, fullest_event = max(candidates, key=lambda item: item[0])
+            cause = fullest_event.cause or "cause not logged"
+            return (
+                f"{format_kb(fullest_event.heap_after_kb)} heap ({pct:.1f}% of run max heap) "
+                f"after Full GC ({cause}) at {event_time(fullest_event)}"
+            )
     trend = summary.floor_trend
     cleaned = cleaned_floors(trend)
     if not cleaned:
@@ -346,6 +369,14 @@ def build_frequency_rows(summary: GCSummary) -> list[tuple[str, str]]:
         rows.append(("Explicit Full GCs (System.gc() etc.)", str(summary.explicit_full_gc_count)))
     if summary.metadata_full_gc_count:
         rows.append(("Metaspace-triggered Full GCs", str(summary.metadata_full_gc_count)))
+    other_full = (
+        summary.full_gc_count
+        - summary.heap_full_gc_count
+        - summary.explicit_full_gc_count
+        - summary.metadata_full_gc_count
+    )
+    if other_full > 0:
+        rows.append(("Other / uncategorized Full GCs", str(other_full)))
     if summary.avg_full_gc_interval_min is not None:
         rows.append(
             (
@@ -640,7 +671,7 @@ def build_floor_rows(summary: GCSummary) -> list[tuple[str, str]]:
         )
     if trend.step_change is not None:
         rows.append(("⚠ Step change", describe_floor_step(trend)))
-    if trend.assessed and trend.slope_mb_per_hour is not None and trend.p_value is not None:
+    if trend.assessed and trend.slope_mb_per_hour is not None:
         pct = (
             f" ({trend.slope_pct_per_hour:+.2f}% of capacity/h)"
             if trend.slope_pct_per_hour is not None
@@ -659,23 +690,27 @@ def build_floor_rows(summary: GCSummary) -> list[tuple[str, str]]:
         if trend.growth_pct_of_capacity is not None:
             growth += f" ({trend.growth_pct_of_capacity:+.1f}% of capacity)"
         rows.append(("Growth over the span", f"{growth} in {trend.span_hours:.1f} h"))
-        p_text = "< 0.001" if trend.p_value < 0.001 else f"{trend.p_value:.3f}"
-        sampled = (
-            f" on {trend.trend_sample_size} evenly spaced floors"
-            if trend.trend_sample_size < len(used)
-            else ""
-        )
-        rows.append(("Trend test (Mann-Kendall p)", f"{p_text}{sampled}"))
-        verdicts = {
-            "growing": "growing: the trend is consistent and large enough to matter",
-            "stable": "no material growth",
-            "unclear": (
-                "too few samples to confirm a trend"
-                if len(used) < 5
-                else "no consistent trend: the floors moved, but not steadily"
-            ),
-        }
-        rows.append(("Verdict", verdicts[trend.direction or "stable"]))
+        if trend.p_value is not None:
+            p_text = "< 0.001" if trend.p_value < 0.001 else f"{trend.p_value:.3f}"
+            sampled = (
+                f" on {trend.trend_sample_size} evenly spaced floors"
+                if trend.trend_sample_size < len(used)
+                else ""
+            )
+            rows.append(("Trend test (Mann-Kendall p)", f"{p_text}{sampled}"))
+        else:
+            rows.append(("Descriptive trend", f"{trend.pattern}, {describe_trend_numbers(trend)}"))
+        if trend.p_value is not None:
+            verdicts = {
+                "growing": "growing: the trend is consistent and large enough to matter",
+                "stable": "no material growth",
+                "unclear": (
+                    "too few samples to confirm a trend"
+                    if len(used) < 5
+                    else "no consistent trend: the floors moved, but not steadily"
+                ),
+            }
+            rows.append(("Verdict", verdicts[trend.direction or "stable"]))
         if to_capacity := describe_time_to_capacity(trend):
             rows.append(("Projection", to_capacity))
     elif trend.assessed:
@@ -693,9 +728,24 @@ def build_floor_table(summary: GCSummary, limit: int = 30) -> tuple[list[str], l
     """
     headers = ["Time", "After", "Occupancy", "Share"]
     floors = summary.floor_trend.floors
-    if len(floors) > limit:  # keep first, last and an even spread
-        step = (len(floors) - 1) / (limit - 1)
-        floors = [floors[round(i * step)] for i in range(limit)]
+    if len(floors) > limit:  # keep first, last, peak, step-change points, and an even spread
+        must_keep: set[int] = {0, len(floors) - 1}
+        peak_idx = max(range(len(floors)), key=lambda i: floors[i].value_kb)
+        must_keep.add(peak_idx)
+        if step := summary.floor_trend.step_change:
+            for i, floor in enumerate(floors):
+                if floor is step.before or floor is step.after:
+                    must_keep.add(i)
+        step_size = (len(floors) - 1) / (limit - 1)
+        picked = {round(i * step_size) for i in range(limit)}
+        for idx in sorted(must_keep):
+            if idx not in picked and len(picked) >= limit:
+                # Replace the nearest non-pinned sample to keep total rows == limit
+                replaceable = [p for p in picked if p not in must_keep]
+                if replaceable:
+                    picked.remove(min(replaceable, key=lambda p: abs(p - idx)))
+            picked.add(idx)
+        floors = [floors[i] for i in sorted(picked)]
     rows: list[list[str]] = []
     for f in floors:
         old_gen = f.measurement.startswith("old-generation")
@@ -712,7 +762,9 @@ def build_floor_table(summary: GCSummary, limit: int = 30) -> tuple[list[str], l
     return headers, rows
 
 
-def build_old_gen_rows(summary: GCSummary) -> list[tuple[str, str]]:
+def build_old_gen_rows(
+    summary: GCSummary, *, full_gc_with_heap: int | None = None
+) -> list[tuple[str, str]]:
     """Old-gen occupancy (sawtooth) and Full GC effectiveness."""
     rows: list[tuple[str, str]] = []
     basis = summary.old_pct_basis
@@ -725,9 +777,10 @@ def build_old_gen_rows(summary: GCSummary) -> list[tuple[str, str]]:
         if summary.avg_full_gc_reclaimed_pct is not None:
             reclaimed += f" ({summary.avg_full_gc_reclaimed_pct:.1f}% of the heap before it)"
         rows.append(("Avg heap freed per Full GC", reclaimed))
-        rows.append(
-            ("Full GCs that freed heap", f"{summary.full_gc_reducing}/{summary.full_gc_count}")
+        heap_full_denom = (
+            full_gc_with_heap if full_gc_with_heap is not None else summary.full_gc_count
         )
+        rows.append(("Full GCs that freed heap", f"{summary.full_gc_reducing}/{heap_full_denom}"))
         if summary.heap_full_gc_reclaimed_pcts:
             shown = summary.heap_full_gc_reclaimed_pcts[-12:]
             earlier = len(summary.heap_full_gc_reclaimed_pcts) - len(shown)
@@ -1054,8 +1107,16 @@ def build_cms_rows(summary: GCSummary) -> list[tuple[str, str]]:
     rows = [
         ("Concurrent cycles (Initial Marks)", str(cms.concurrent_cycles)),
         ("CMS cycles per hour", per_hour),
-        ("Average Initial Mark pause", format_seconds(cms.average_initial_mark_pause_seconds)),
-        ("Average Remark pause", format_seconds(cms.average_remark_pause_seconds)),
+        (
+            "Average Initial Mark pause",
+            format_seconds(cms.average_initial_mark_pause_seconds)
+            if summary.initial_mark_count
+            else "n/a",
+        ),
+        (
+            "Average Remark pause",
+            format_seconds(cms.average_remark_pause_seconds) if summary.remark_gc_count else "n/a",
+        ),
         ("Concurrent mode failures", str(cms.concurrent_mode_failures)),
         ("Promotion failures", str(summary.promotion_failure_count)),
     ]
@@ -1182,7 +1243,7 @@ def describe_floor_trend(summary: GCSummary) -> str:
     floors = trend.trend_floors
     if not floors:
         return f"Post-GC occupancy trend not assessed: {trend.reason}."
-    what = trend.measurement.capitalize()
+    what = trend.measurement[0].upper() + trend.measurement[1:] if trend.measurement else ""
     first_last = f"{format_kb(floors[0].value_kb)} → {format_kb(floors[-1].value_kb)}"
     step = f" {describe_floor_step(trend)}." if trend.step_change is not None else ""
     if not trend.assessed or trend.slope_mb_per_hour is None:
@@ -1281,7 +1342,7 @@ def build_summary_rows(ctx: ReportContext) -> list[tuple[str, str]]:
     confidence = summary.observation_confidence
     limits = ", ".join(summary.observation_limits)
     rows: list[tuple[str, str]] = [
-        ("Status", determine_overall_status(findings)[0]),
+        ("Status", determine_overall_status(findings, ctx.coverage.unparsed_percentage)[0]),
         ("Observation confidence", f"{confidence} ({limits})" if limits else confidence),
         ("Retention assessment", describe_leak_risk(summary)),
     ]
@@ -1309,16 +1370,20 @@ def build_summary_rows(ctx: ReportContext) -> list[tuple[str, str]]:
             )
         )
     if ctx.events:
-        first = min(ctx.events, key=lambda e: e.pause_start)
-        last = max(ctx.events, key=lambda e: e.pause_end)
-        # with --start/--end the requested bounds are the window, not the first/last pause;
-        # otherwise it runs from the start of the first pause to the end of the last one
-        span = (
-            ctx.window_label.removeprefix("window ")
-            if ctx.window_label
-            else f"{format_time(first.pause_start, first.wall_clock, _start_uptime(first))} to "
-            f"{format_time(last.pause_end, last.wall_clock, _end_uptime(last))}"
-        )
+        if summary.jvm_run_count > 1 and not summary.wall_clock:
+            span = (
+                f"{summary.jvm_run_count} JVM runs (no wall-clock dates; "
+                f"combined {format_duration(summary.runtime_seconds)})"
+            )
+        elif ctx.window_label:
+            span = ctx.window_label.removeprefix("window ")
+        else:
+            first = min(ctx.events, key=lambda e: e.pause_start)
+            last = max(ctx.events, key=lambda e: e.pause_end)
+            span = (
+                f"{format_time(first.pause_start, first.wall_clock, _start_uptime(first))} to "
+                f"{format_time(last.pause_end, last.wall_clock, _end_uptime(last))}"
+            )
         rows.append(("Window", span))
         rows.append(
             ("Time basis", f"{format_duration(summary.runtime_seconds)} of {summary.window_basis}")
@@ -1344,7 +1409,7 @@ def build_summary_rows(ctx: ReportContext) -> list[tuple[str, str]]:
         for kind in GC_KINDS
         if kind in summary.counts_by_kind
     )
-    rows.append(("Pauses", f"{summary.total_event_count} ({kinds})"))
+    rows.append(("Pauses", f"{summary.total_event_count} ({kinds})" if kinds else "0"))
     if ctx.restarts:
         rows.append(("JVM restarts", summarize_restarts(ctx.restarts)))
     rows.append(
@@ -1391,7 +1456,8 @@ def build_summary_rows(ctx: ReportContext) -> list[tuple[str, str]]:
     rows.append(
         (
             "Highest post-Full-GC occupancy",
-            _fullest_cleaned_floor(summary) or "n/a (comparable occupancy and max heap needed)",
+            _fullest_cleaned_floor(summary, ctx.events)
+            or "n/a (comparable occupancy and max heap needed)",
         )
     )
     if summary.full_gc_causes:
@@ -1418,7 +1484,7 @@ def build_summary_rows(ctx: ReportContext) -> list[tuple[str, str]]:
             if len(summary.max_heap_by_segment) > 1
             else "max heap unavailable"
         )
-    elif summary.heap.exceeds_max_heap:
+    if summary.heap.exceeds_max_heap:
         gaps.append("heap limit conflicts with observed occupancy")
     if inconsistent := summary.events_with_inconsistent_data:
         gaps.append(
@@ -1449,9 +1515,11 @@ def report_findings(ctx: ReportContext) -> list[Finding]:
     return ctx.findings
 
 
-def determine_overall_status(findings: list[Finding]) -> tuple[str, Style]:
-    """Overall status text and style: the worst severity among the findings."""
-    status = overall_status(findings)
+def determine_overall_status(
+    findings: list[Finding], unparsed_percentage: float = 0.0
+) -> tuple[str, Style]:
+    """Overall status text and style: worst severity among findings and parse completeness."""
+    status = report_status(findings, unparsed_percentage)
     if status == "critical":
         return "✖ CRITICAL - ACTION REQUIRED", "critical"
     if status == "warning":
@@ -1496,7 +1564,7 @@ def build_sections(ctx: ReportContext) -> list[Section]:
 
     # Lead with the decision and evidence limits, then give ranked findings.
     findings = report_findings(ctx)
-    status_style = determine_overall_status(findings)[1]
+    status_style = determine_overall_status(findings, ctx.coverage.unparsed_percentage)[1]
     out.append(
         Section(
             id="summary",
@@ -1563,11 +1631,16 @@ def build_sections(ctx: ReportContext) -> list[Section]:
             )
         )
     without_heap = s.total_event_count - s.heap.events_with_heap_data
+    is_filtered = bool(ctx.window_label) or (
+        len(ctx.segments) > 1 and ctx.segment_label != "all segments"
+    )
     appendix.append(
         _kv(
             "coverage",
             "Parsing Coverage",
-            build_parsing_coverage_rows(ctx.coverage, s.total_event_count, without_heap),
+            build_parsing_coverage_rows(
+                ctx.coverage, s.total_event_count, without_heap, filtered=is_filtered
+            ),
         )
     )
     if len(ctx.file_coverages) > 1:
@@ -1590,7 +1663,7 @@ def build_sections(ctx: ReportContext) -> list[Section]:
                 build_restart_table(ctx.restarts),
             )
         )
-    if ctx.events:
+    if ctx.events and not (s.jvm_run_count > 1 and not s.wall_clock):
         first, last = ctx.events[0], ctx.events[-1]
         appendix.append(
             _kv(
@@ -1601,7 +1674,7 @@ def build_sections(ctx: ReportContext) -> list[Section]:
                     last.timestamp,
                     first.uptime_seconds,
                     last.uptime_seconds,
-                    first.wall_clock,
+                    first.wall_clock and last.wall_clock,
                 ),
             )
         )
@@ -1654,8 +1727,18 @@ def build_sections(ctx: ReportContext) -> list[Section]:
 
     out.append(_kv("floor", "Post-GC Occupancy Trend", build_floor_rows(s)))
     if s.floor_trend.floors:
-        out.append(_table("floors", "Post-GC Occupancy Samples", build_floor_table(s)))
-    if old_rows := build_old_gen_rows(s):
+        total_floors = len(s.floor_trend.floors)
+        floor_table = build_floor_table(s)
+        floor_title = (
+            f"Post-GC Occupancy Samples ({len(floor_table[1])} of {total_floors}, evenly spaced)"
+            if len(floor_table[1]) < total_floors
+            else "Post-GC Occupancy Samples"
+        )
+        floor_section = _table("floors", floor_title, floor_table)
+        floor_section.total_rows = total_floors
+        out.append(floor_section)
+    full_gc_with_heap = sum(1 for e in ctx.events if e.gc_kind == "Full" and e.has_heap_data)
+    if old_rows := build_old_gen_rows(s, full_gc_with_heap=full_gc_with_heap):
         out.append(_kv("old_gen", "Old Generation", old_rows))
     if s.period_stats:
         out.append(_table("periods", "Trend (Early / Middle / Late)", build_trend_table(s)))

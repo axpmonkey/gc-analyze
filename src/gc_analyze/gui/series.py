@@ -8,7 +8,8 @@ is missing instead of drawing it as zero.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import timedelta
 from statistics import median
 from typing import Literal
 
@@ -69,6 +70,15 @@ class TimelineData:
     utc_offset_seconds: float
     start: float
     end: float
+    offset_times: FloatArray = field(default_factory=lambda: np.asarray([], dtype=np.float64))
+    offset_values: FloatArray = field(default_factory=lambda: np.asarray([], dtype=np.float64))
+
+    def utc_offset_at(self, moment: float) -> float:
+        """UTC offset in seconds at ``moment``, accounting for DST transitions in the log."""
+        if not self.offset_times.size:
+            return self.utc_offset_seconds
+        index = int(np.searchsorted(self.offset_times, moment, side="right")) - 1
+        return float(self.offset_values[max(0, index)])
 
     def restart_near(self, moment: float, tolerance_seconds: float) -> JVMRestart | None:
         """The restart whose gap or start is within reach of ``moment``."""
@@ -94,31 +104,102 @@ def _array(values: list[float]) -> FloatArray:
     return np.asarray(values, dtype=np.float64)
 
 
+def downsample_peak(
+    x: FloatArray, y: FloatArray, max_buckets: int = 2000
+) -> tuple[FloatArray, FloatArray]:
+    """NaN-safe, tail-preserving peak downsampling per contiguous finite run segment.
+
+    Unlike pyqtgraph's built-in peak downsampling (which contaminates buckets containing NaN
+    run separators and drops the final ``len % ds`` tail points), this splits on NaN, keeps
+    every segment's remainder tail, and preserves exact min/max extremes in every bucket.
+    """
+    if x.size <= max_buckets * 2:
+        return x, y
+    finite = np.isfinite(x) & np.isfinite(y)
+    if not finite.any():
+        return x[:0], y[:0]
+    padded = np.concatenate(([False], finite, [False]))
+    starts = np.flatnonzero(padded[1:] & ~padded[:-1])
+    ends = np.flatnonzero(~padded[1:] & padded[:-1])
+    total_finite = int(np.sum(ends - starts))
+    if total_finite <= max_buckets * 2:
+        return x, y
+    out_x: list[FloatArray] = []
+    out_y: list[FloatArray] = []
+    for seg_index, (seg_start, seg_end) in enumerate(
+        zip(starts.tolist(), ends.tolist(), strict=True)
+    ):
+        if seg_index > 0:
+            out_x.append(np.asarray([x[seg_start]], dtype=np.float64))
+            out_y.append(np.asarray([np.nan], dtype=np.float64))
+        sx, sy = x[seg_start:seg_end], y[seg_start:seg_end]
+        budget = max(2, round(max_buckets * (sx.size / total_finite)))
+        if sx.size <= budget * 2:
+            out_x.append(sx)
+            out_y.append(sy)
+            continue
+        ds = max(2, sx.size // budget)
+        n = sx.size // ds
+        full = n * ds
+        y2 = sy[:full].reshape((n, ds))
+        x_mid = sx[ds // 2 : full : ds]
+        x1 = np.repeat(x_mid, 2)
+        y1 = np.empty(n * 2, dtype=np.float64)
+        y1[0::2] = y2.max(axis=1)
+        y1[1::2] = y2.min(axis=1)
+        out_x.append(x1)
+        out_y.append(y1)
+        if full < sx.size:
+            tail_x = sx[full:]
+            tail_y = sy[full:]
+            mid = tail_x[tail_x.size // 2]
+            out_x.append(np.asarray([mid, mid], dtype=np.float64))
+            out_y.append(np.asarray([tail_y.max(), tail_y.min()], dtype=np.float64))
+    return np.concatenate(out_x), np.concatenate(out_y)
+
+
 def _before_after_line(
     events: list[GCEvent], sizes: Callable[[GCEvent], SizePair]
 ) -> tuple[FloatArray, FloatArray]:
-    """Occupancy in GB rising to each pause and dropping across it, broken between JVM runs."""
-    xs: list[float] = []
-    ys: list[float] = []
-    previous_run: int | None = None
+    """Occupancy in GB rising to each pause and dropping across it, broken between JVM runs.
+
+    Groups by JVM run so overlapping runs (two servers opened together) keep intact lines
+    instead of shattering into NaN-separated singletons.
+    """
+    by_run: dict[int, list[GCEvent]] = {}
     for event in events:
-        before, after = sizes(event)
-        if before is None and after is None:
+        by_run.setdefault(event.segment, []).append(event)
+    ordered_runs = sorted(by_run.values(), key=lambda run: run[0].pause_start.timestamp())
+    out_x: list[FloatArray] = []
+    out_y: list[FloatArray] = []
+    for run_events in ordered_runs:
+        xs: list[float] = []
+        ys: list[float] = []
+        for event in run_events:
+            before, after = sizes(event)
+            if before is None and after is None:
+                continue
+            start, end = event.pause_start.timestamp(), event.pause_end.timestamp()
+            if before is not None:
+                xs.append(start)
+                ys.append(before / KB_PER_GB)
+            if after is not None:
+                xs.append(end)
+                ys.append(after / KB_PER_GB)
+        if not xs:
             continue
-        start, end = event.pause_start.timestamp(), event.pause_end.timestamp()
-        if previous_run is not None and event.segment != previous_run:
-            xs.append(start)
-            ys.append(float("nan"))
-        previous_run = event.segment
-        if before is not None:
-            xs.append(start)
-            ys.append(before / KB_PER_GB)
-        if after is not None:
-            xs.append(end)
-            ys.append(after / KB_PER_GB)
-    # Log clocks resolve milliseconds, so back-to-back pauses can overlap by a hair; the
-    # plot needs times that never go backwards.
-    return np.maximum.accumulate(_array(xs)) if xs else _array(xs), _array(ys)
+        # Log clocks resolve milliseconds, so back-to-back pauses within one run can overlap
+        # by a hair; keep each run's own time series non-decreasing.
+        rx = np.maximum.accumulate(_array(xs))
+        ry = _array(ys)
+        if out_x:
+            out_x.append(np.asarray([rx[0]], dtype=np.float64))
+            out_y.append(np.asarray([np.nan], dtype=np.float64))
+        out_x.append(rx)
+        out_y.append(ry)
+    if not out_x:
+        return _array([]), _array([])
+    return np.concatenate(out_x), np.concatenate(out_y)
 
 
 def _heap(event: GCEvent) -> SizePair:
@@ -143,14 +224,14 @@ def _survivor(event: GCEvent) -> SizePair:
 def _committed_line(events: list[GCEvent]) -> tuple[FloatArray, FloatArray]:
     """Committed heap as steps: it changes in a pause and holds until the next one."""
     committed: dict[int, tuple[int, int]] = {}
-    previous: GCEvent | None = None
+    previous_by_run: dict[int, GCEvent] = {}
     for event in events:
         if not event.has_heap_data:
             continue
-        same_run = previous is not None and previous.segment == event.segment
-        before = previous.heap_total_kb if previous and same_run else event.heap_total_kb
+        previous = previous_by_run.get(event.segment)
+        before = previous.heap_total_kb if previous is not None else event.heap_total_kb
         committed[id(event)] = (before, event.heap_total_kb)
-        previous = event
+        previous_by_run[event.segment] = event
     return _before_after_line(events, lambda event: committed.get(id(event), (None, None)))
 
 
@@ -160,7 +241,7 @@ def _max_heap_line(
     """One level per JVM run, over the time that run was observed."""
     xs: list[float] = []
     ys: list[float] = []
-    for run, (start, end) in _run_spans(events).items():
+    for run, (start, end) in sorted(_run_spans(events).items(), key=lambda item: item[1][0]):
         capacity = max_heap_by_run.get(run)
         if capacity is None:
             continue
@@ -245,8 +326,11 @@ def paused_share(
     edges = origin + np.arange(first, first + count + 1, dtype=np.float64) * length
     paused = np.diff(_overlap_up_to(pauses, edges))
     seen = np.diff(_overlap_up_to(observed, edges))
+    # Avoid small-denominator spikes when a final pause barely crosses a slice boundary:
+    # slices with less than a quarter of a slice observed divide by the full slice length.
+    denominator = np.where(seen >= 0.25 * length, seen, length)
     share = np.full(count, np.nan)
-    np.divide(paused * 100, seen, out=share, where=seen > 0)
+    np.divide(paused * 100, denominator, out=share, where=seen > 0)
     return edges[:-1], share, paused, length
 
 
@@ -306,11 +390,20 @@ def build_timeline_data(result: AnalysisResult) -> TimelineData:
         series[key] = PlotSeries(key, label, panel, style, data[0], data[1], reason)
 
     floor_name = "Old-gen floor" if trend.metric == "old" else "Heap floor"
-    floors = trend.floors
-    # A floor is what is left when its pause ends; the log may stamp the pause's start
+    # Plot only comparable, complete floors (never uncleaned G1 Remark pauses or mixed metrics).
+    floors = [
+        floor
+        for floor in trend.floors
+        if floor.complete and (not trend.measurement or floor.measurement == trend.measurement)
+    ]
+    # Full/Mixed floors are left when the pause ends; CMS sweep floors are old-gen occupancy
+    # *before* the next young pause starts.
     pause_ends = {event.timestamp: event.pause_end.timestamp() for event in events}
+    pause_starts_by_ts = {event.timestamp: event.pause_start.timestamp() for event in events}
 
     def floor_time(floor: FloorPoint) -> float:
+        if floor.measurement.startswith("old-generation"):
+            return pause_starts_by_ts.get(floor.timestamp, floor.timestamp.timestamp())
         return pause_ends.get(floor.timestamp, floor.timestamp.timestamp())
 
     floor_points = (
@@ -382,6 +475,14 @@ def build_timeline_data(result: AnalysisResult) -> TimelineData:
     cycles = cycle_spans(result.side_records, wall_clock=wall_clock)
     restarts, restarts_missing = _restarts_shown(result, {event.segment for event in events})
     offset = events[0].timestamp.utcoffset() if events else None
+    offset_times_list: list[float] = []
+    offset_values_list: list[float] = []
+    if wall_clock:
+        for event in events:
+            event_offset = (event.timestamp.utcoffset() or timedelta()).total_seconds()
+            if not offset_values_list or event_offset != offset_values_list[-1]:
+                offset_times_list.append(event.pause_start.timestamp())
+                offset_values_list.append(event_offset)
     return TimelineData(
         series=series,
         events=events,
@@ -401,4 +502,6 @@ def build_timeline_data(result: AnalysisResult) -> TimelineData:
         utc_offset_seconds=offset.total_seconds() if offset is not None else 0.0,
         start=run_spans[0][0] if run_spans else 0.0,
         end=run_spans[-1][1] if run_spans else 0.0,
+        offset_times=_array(offset_times_list),
+        offset_values=_array(offset_values_list),
     )

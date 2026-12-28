@@ -11,7 +11,12 @@ import re
 from bisect import bisect_right
 from collections.abc import Callable, Sequence
 
+from .jvm_runs import JVM_START_HEADER, PRINTED_FLAGS_LINE
 from .models import CandidateCoverage, PauseRecord
+
+_PRINTED_FLAGS_RE: re.Pattern[str] = re.compile(PRINTED_FLAGS_LINE)
+_UNIFIED_LINE_RE: re.Pattern[str] = re.compile(r"^\[[^\]]+\]")
+_LEGACY_MAX_BACKTRACK = 40
 
 # Substrings that mark a line as a GC pause record, across collectors and log formats.
 GC_CANDIDATE_MARKERS: tuple[str, ...] = (
@@ -53,8 +58,8 @@ def is_gc_candidate_line(line: str) -> bool:
     """Return True if the line looks like a GC pause record, whether or not it parses."""
     if not line or line[0].isspace():
         return False  # indented lines are details of the record above
-    if line.startswith("CommandLine flags:"):  # e.g. "-XX:+UseParNewGC" contains "ParNew"
-        return False
+    if line.startswith("CommandLine flags:") or _PRINTED_FLAGS_RE.match(line):
+        return False  # e.g. "-XX:+UseParNewGC" contains "ParNew"
     if "[gc,exit" in line or "[gc,heap,exit" in line:
         return False  # the heap summary printed at JVM exit ("DefNew total 19648K, used ...")
     # every marker contains one of these; most lines of a catalina.out contain none
@@ -91,13 +96,45 @@ def find_truncated_final_record(
     if not lines:
         return None
     last, line = lines[-1]
-    if not UNIFIED_GC_ID_LINE.search(line):
-        unfinished = line.count("[") > line.count("]")
-        if not is_covered(last) and unfinished and is_gc_candidate_line(line):
+    window = lines[-TRUNCATION_LOOKBACK_LINES:]
+    # Stop looking backwards at the newest JVM startup header so an earlier run's crash
+    # never bleeds into a clean subsequent run in the same file.
+    run_start = 0
+    for pos in range(len(window) - 1, -1, -1):
+        if JVM_START_HEADER.search(window[pos][1].rstrip()):
+            run_start = pos + 1
+            break
+    current_run = window[run_start:]
+    if not current_run:
+        return None
+    is_unified_tail = bool(
+        UNIFIED_GC_ID_LINE.search(line)
+        or (
+            line.startswith("[")
+            and any(_UNIFIED_LINE_RE.match(text) and "GC(" in text for _, text in current_run[-20:])
+        )
+    )
+    if not is_unified_tail:
+        if (
+            not is_covered(last)
+            and line.count("[") > line.count("]")
+            and is_gc_candidate_line(line)
+        ):
             return last
+        # Java 8 multi-line pause cut off on an indented detail line: check whether the
+        # enclosing column-0 record opener has unclosed brackets and was not parsed.
+        if line[:1].isspace():
+            depth = 0
+            for index, text in reversed(current_run[-_LEGACY_MAX_BACKTRACK:]):
+                depth += text.count("[") - text.count("]")
+                if text[:1].isspace() or not text.strip():
+                    continue
+                if not is_covered(index) and depth > 0 and is_gc_candidate_line(text):
+                    return index
+                break
         return None
     finished: set[str] = set()
-    for index, text in reversed(lines[-TRUNCATION_LOOKBACK_LINES:]):
+    for index, text in reversed(current_run):
         match = UNIFIED_PAUSE_OPENER.search(text.rstrip())
         if match is None:
             continue
@@ -179,9 +216,10 @@ def compute_candidate_coverage(
     log_lines: Sequence[str], records: Sequence[PauseRecord], label: str | None = None
 ) -> CandidateCoverage:
     """``coverage_from_scan`` for lines already in memory."""
+    tail_start = max(0, len(log_lines) - TRUNCATION_TAIL_LINES)
     return coverage_from_scan(
         [index for index, line in enumerate(log_lines) if is_gc_candidate_line(line)],
-        list(enumerate(log_lines))[-TRUNCATION_TAIL_LINES:],
+        list(enumerate(log_lines[tail_start:], start=tail_start)),
         len(log_lines),
         records,
         lambda wanted: {index: log_lines[index] for index in wanted},

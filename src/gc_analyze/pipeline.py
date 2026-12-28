@@ -177,9 +177,16 @@ def _apply_segment_region_sizes(
         if config and config.g1_heap_region_size_bytes:
             region_kb_by_segment[segment] = config.g1_heap_region_size_bytes // 1024
     for loaded in files:
-        if isinstance(loaded.parser, UnifiedGCParser) and loaded.parser.last_region_size_kb:
-            for event in loaded.events:
-                region_kb_by_segment.setdefault(event.segment, loaded.parser.last_region_size_kb)
+        if isinstance(loaded.parser, UnifiedGCParser):
+            for event_index, size_kb in loaded.parser.region_sizes_by_event_index:
+                if event_index < len(loaded.events):
+                    region_kb_by_segment.setdefault(loaded.events[event_index].segment, size_kb)
+            if loaded.parser.last_region_size_kb and loaded.events:
+                segments_in_file = {event.segment for event in loaded.events}
+                if len(segments_in_file) == 1:
+                    region_kb_by_segment.setdefault(
+                        next(iter(segments_in_file)), loaded.parser.last_region_size_kb
+                    )
     for loaded in files:
         if not loaded.unapplied_regions:
             continue
@@ -520,7 +527,9 @@ def analyze_loaded(
         return summary
 
     selected_runs = {event.segment for event in events}
-    log_tz = next((e.timestamp.tzinfo for e in all_events if e.wall_clock), None)
+    log_tz = next((e.timestamp.tzinfo for e in events if e.wall_clock), None) or next(
+        (e.timestamp.tzinfo for e in all_events if e.wall_clock), None
+    )
     start_dt = parse_time_option(start, "--start", log_tz)
     end_dt = parse_time_option(end, "--end", log_tz)
     if start_dt is not None and end_dt is not None and end_dt <= start_dt:

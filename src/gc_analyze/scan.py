@@ -16,9 +16,11 @@ from .jvm_runs import HeaderScanner, pid_changed, uptime_went_back
 from .models import SideRecord
 from .parsers import log_line_times, parse_unified_prefix, side_record_for
 
-# "GC(3) Using 8 workers of 8 for evacuation" is written for every collection; only the first
-# after each run boundary (or a change of value) is kept for the JVM configuration.
-_WORKERS = re.compile(r"Using\s+\d+\s+workers?\s+of\s+(\d+)")
+# "GC(3) Using 8 workers of 8 for evacuation" / "... for marking" is written for every
+# collection; keep the first after each run boundary (or a change of value) per role so
+# concurrent-marking worker lines never hide parallel-worker lines.
+_WORKERS = re.compile(r"Using\s+\d+\s+workers?\s+of\s+(\d+)\s+for\s+(\S+)")
+_CONCURRENT_WORKER_ROLES = frozenset({"marking", "rebuild", "concurrent"})
 
 type TimedLine = tuple[int, str]  # (line index, datestamp as logged; parsed only when used)
 type UptimeLine = tuple[int, float]
@@ -46,8 +48,14 @@ def _is_config_line(line: str) -> bool:
         or "CommandLine flags" in line
         or "[gc,init" in line
         or "Heap Max Capacity" in line
+        or "Heap Min Capacity" in line
+        or "Heap Initial Capacity" in line
         or "Heap address:" in line
-        or "egion size" in line
+        or "region size" in line.lower()
+        or "Parallel Workers:" in line
+        or "Concurrent Workers:" in line
+        or "Large Page Support:" in line
+        or "Pre-touch:" in line
         or (" VM (" in line and " JRE (" in line)
     )
 
@@ -75,8 +83,10 @@ class FileScan:
     _need_candidate_mark: bool = True
     _waiting_stamp: list[TimeMark] = field(default_factory=list[TimeMark])
     _waiting_uptime: list[TimeMark] = field(default_factory=list[TimeMark])
-    _workers_kept: str | None = None  # value of the last kept workers line
-    _boundary_since_workers: bool = True
+    _workers_kept: dict[bool, str] = field(default_factory=dict[bool, str])
+    _boundary_since_workers: dict[bool, bool] = field(
+        default_factory=lambda: {False: True, True: True}
+    )
 
     def on_line(self, index: int, line: str) -> None:
         """Take line ``index`` (0-based); lines arrive once each, in order."""
@@ -122,17 +132,18 @@ class FileScan:
 
     def _keep_config(self, line: str, boundary: bool) -> None:
         if boundary:
-            self._boundary_since_workers = True
+            self._boundary_since_workers[False] = True
+            self._boundary_since_workers[True] = True
         if _is_config_line(line):
             self.config_lines.append((self.total_lines - 1, line))
-        elif (
-            "workers" in line
-            and (match := _WORKERS.search(line))
-            and (self._boundary_since_workers or match.group(1) != self._workers_kept)
-        ):
-            self.config_lines.append((self.total_lines - 1, line))
-            self._workers_kept = match.group(1)
-            self._boundary_since_workers = False
+        elif "workers" in line and (match := _WORKERS.search(line)):
+            is_concurrent = match.group(2).lower() in _CONCURRENT_WORKER_ROLES
+            if self._boundary_since_workers[is_concurrent] or match.group(
+                1
+            ) != self._workers_kept.get(is_concurrent):
+                self.config_lines.append((self.total_lines - 1, line))
+                self._workers_kept[is_concurrent] = match.group(1)
+                self._boundary_since_workers[is_concurrent] = False
 
     def _take_time(self, index: int, stamp: str | None, uptime: float | None) -> None:
         if stamp is not None:

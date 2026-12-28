@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from html import escape
 
-from ..findings import overall_status
+from ..findings import report_status
 from ..models import Finding
 from ..outputs import AnalysisReport
 from ..report import Section, finding_lines
@@ -72,6 +72,6 @@ def sections_html(report: AnalysisReport, wanted: tuple[str, ...]) -> str:
 
 def summary_html(report: AnalysisReport) -> str:
     """Status, then every section that has no tab of its own."""
-    status = STATUS_TEXT[overall_status(report.findings)]
+    status = STATUS_TEXT[report_status(report.findings, report.result.coverage.unparsed_percentage)]
     rest = [section for section in report.sections if section.id not in ELSEWHERE]
     return f"<h2>{status}</h2>" + "".join(section_html(section) for section in rest)

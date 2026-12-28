@@ -31,6 +31,7 @@ from .analysis import (
     longest_full_gc_streak,
     window_name,
 )
+from .coverage import UNPARSED_WARNING_THRESHOLD_PCT
 from .models import (
     CandidateCoverage,
     Finding,
@@ -68,6 +69,14 @@ def overall_status(findings: list[Finding]) -> Status:
     if any(f.severity == "warning" for f in findings):
         return "warning"
     return "ok"
+
+
+def report_status(findings: list[Finding], unparsed_percentage: float = 0.0) -> Status:
+    """Status across all report formats: upgrades 'ok' to 'warning' on >1% unparsed GC lines."""
+    status = overall_status(findings)
+    if status == "ok" and unparsed_percentage > UNPARSED_WARNING_THRESHOLD_PCT:
+        return "warning"
+    return status
 
 
 def _severity(warnings: list[HealthWarning]) -> Severity:
@@ -168,7 +177,8 @@ def _truncated_record_context(record: str, events: list[GCEvent]) -> list[str]:
     """What the JVM was doing just before the unfinished final record."""
     if not events:
         return []
-    last = events[-1]
+    latest_run = max(event.segment for event in events)
+    last = next((e for e in reversed(events) if e.segment == latest_run), events[-1])
     lines = [
         f"Last finished pause: {last.gc_kind} ({last.cause or 'cause not logged'}), "
         f"{format_pause(last.pause_time_seconds)}, ending at "
@@ -202,13 +212,26 @@ def _end_uptime(event: GCEvent) -> float | None:
     return event.uptime_seconds + event.pause_time_seconds
 
 
+def _sentence_case(text: str) -> str:
+    """Uppercase only the first letter so acronyms like Full-GC and CMS stay intact."""
+    return text[0].upper() + text[1:] if text else ""
+
+
 def _trailing_full_gcs(events: list[GCEvent]) -> int:
-    """How many Full GCs the window ends with, back to back."""
+    """How many back-to-back heap-pressure Full GCs the final run ends with."""
+    if not events:
+        return 0
+    latest_run = max(event.segment for event in events)
+    run_events = [event for event in events if event.segment == latest_run]
     count = 0
-    for event in reversed(events):
-        if event.gc_kind != "Full":
+    later: GCEvent | None = None
+    for event in reversed(run_events):
+        if not is_heap_pressure_full_gc(event):
+            break
+        if later is not None and (later.pause_start - event.pause_end).total_seconds() > 300.0:
             break
         count += 1
+        later = event
     return count
 
 
@@ -243,7 +266,8 @@ def build_findings(
     # ---- the log stops inside a collection
     if coverage is not None and coverage.truncated_final_record and summary.includes_log_tail:
         record = coverage.truncated_final_record
-        in_full_gc = "Full" in record
+        record_body = record.split(": ", 1)[1] if ": " in record else record
+        in_full_gc = "Full" in record_body
         trailing = _trailing_full_gcs(events)
         findings.append(
             Finding(
@@ -297,9 +321,12 @@ def build_findings(
             f"In the worst 5 minutes: {seconds:.0f} s in {label} pauses"
             for label, seconds in sorted(by_kind.items(), key=lambda item: -item[1])[:2]
         ]
-        evidence.append(
-            f"Whole-window overhead is {summary.gc_overhead_pct:.1f}%, which hides this"
-        )
+        if summary.gc_overhead_pct < worst.share_percentage * 0.7:
+            evidence.append(
+                f"Whole-window overhead is {summary.gc_overhead_pct:.1f}%, which hides this"
+            )
+        else:
+            evidence.append(f"Whole-window overhead is {summary.gc_overhead_pct:.1f}%")
         findings.append(
             Finding(
                 severity=_severity(taken),
@@ -333,10 +360,20 @@ def build_findings(
                 advice_for("old_gen_slack", major).source,
             )
         floors = comparable_floors(trend)[-3:]
-        is_full_gc_basis = bool(cleaned_floors(trend)) or summary.peak_post_full_old is not None
+        pressures = [
+            *(f.pct_of_capacity or 0.0 for f in cleaned_floors(trend)),
+            *(
+                [summary.peak_post_full_old.pct_of_capacity or 0.0]
+                if summary.peak_post_full_old is not None
+                else []
+            ),
+        ]
+        full_gc_exceeded = any(p > summary.thresholds.heap_warning_percentage for p in pressures)
+        is_full_gc_basis = full_gc_exceeded
         floor_label = (
             "Last post-Full-GC heap floors: "
             if is_full_gc_basis
+            and all(f.measurement == "post-Full-GC heap occupancy" for f in floors)
             else "Last comparable post-GC floors: "
         )
         findings.append(
@@ -530,7 +567,7 @@ def build_findings(
             Finding(
                 severity=_severity(taken),
                 title=(
-                    f"{trend.measurement.capitalize()} is rising "
+                    f"{_sentence_case(trend.measurement)} is rising "
                     f"{format_mb_per_hour(trend.slope_mb_per_hour)}"
                 ),
                 when=f"{floor_when(floors[0])} to {floor_when(floors[-1])}",
@@ -556,7 +593,7 @@ def build_findings(
     top = heapq.nlargest(10, events, key=lambda e: e.pause_time_seconds)
     longest_pause = top[0] if top else None
     taken = warnings.claim("p99_pause", "long_pause")
-    has_full_gc_finding = any("Full GC" in f.title for f in findings)
+    has_full_gc_finding = any(f.code == "full_gc" for f in findings)
     if longest_pause and (taken or longest_pause.pause_time_seconds >= LONG_PAUSE_SECONDS):
         pause_advice: list[Advice] = []
         kind = longest_pause.gc_kind
@@ -822,8 +859,8 @@ def build_findings(
         evidence = [w.text for w in taken]
         if config and config.g1_heap_region_size_bytes:
             evidence.append(
-                f"Region size is {config.g1_heap_region_size_bytes // 1048576} MiB. "
-                f"Objects larger than {config.g1_heap_region_size_bytes / 2097152:g} MiB "
+                f"Region size is {_size(config.g1_heap_region_size_bytes / 1024)}. "
+                f"Objects larger than {_size(config.g1_heap_region_size_bytes / 2048)} "
                 "are humongous"
             )
         findings.append(
@@ -859,7 +896,7 @@ def build_findings(
             if g1_metrics.median_marking_start_pct is not None:
                 evidence.append(
                     "Marking starts with the old generation at a median "
-                    f"{g1_metrics.median_marking_start_pct:.0f}% of max heap"
+                    f"{g1_metrics.median_marking_start_pct:.0f}% of {summary.old_pct_basis}"
                 )
             floors_pct = [
                 f.pct_of_capacity for f in cleaned_floors(trend) if f.pct_of_capacity is not None
@@ -914,7 +951,7 @@ def build_findings(
     # ---- metaspace
     if taken := warnings.claim("metaspace_full_gc"):
         current = (
-            f" (currently {config.metaspace_size_bytes // 1048576} MiB)"
+            f" (currently {_size(config.metaspace_size_bytes / 1024)})"
             if config and config.metaspace_size_bytes
             else ""
         )
@@ -1008,11 +1045,13 @@ def build_findings(
 
     # ---- informational
     basis = "max heap" if heap.max_heap_known else "committed heap"
+    has_heap_occupancy = any(f.code == "heap_occupancy" for f in findings)
     if (
-        not trend.trend_floors
+        not has_heap_occupancy
+        and not trend.trend_floors
         and len(summary.max_heap_by_segment) <= 1
         and heap.events_with_heap_data
-        and heap.peak_after_gc_pct > HEAP_NOT_COLLECTED_NOTE_PERCENTAGE
+        and heap.peak_after_gc_pct > summary.thresholds.heap_warning_percentage
     ):
         bound = summary.live_set_bound
         evidence = [
@@ -1184,15 +1223,16 @@ def build_diagnosis(
             f"{floor_when(step.after)}"
         )
     elif summary.leak.verdict == "growing" and trend.slope_mb_per_hour is not None:
+        slope_text = format_mb_per_hour(trend.slope_mb_per_hour)
         parts.append(
-            f"{trend.measurement.capitalize()} rose {format_mb_per_hour(trend.slope_mb_per_hour)} "
+            f"{_sentence_case(trend.measurement)} rose {slope_text} "
             f"over {trend.span_hours:.1f} h (from {_size(floors[0].value_kb)} to "
             f"{_size(floors[-1].value_kb)})"
         )
     if floors and floors[-1].pct_of_capacity is not None:
         of = "the old generation" if trend.metric == "old" else "the heap"
         latest = floors[-1].pct_of_capacity
-        if latest > 80:
+        if latest > summary.thresholds.heap_warning_percentage:
             label = (
                 "post-Full-GC occupancy"
                 if trend.measurement == "post-Full-GC heap occupancy"
@@ -1206,7 +1246,10 @@ def build_diagnosis(
             f"Full GCs freed less than {limit:g}% of the heap"
         )
     worst = next((w for w in summary.worst_pause_shares if w.window_seconds == 300.0), None)
-    if worst is not None and worst.share_percentage > 25:
+    if (
+        worst is not None
+        and worst.share_percentage > summary.thresholds.pause_share_warning_percentage
+    ):
         parts.append(
             f"in the worst 5 minutes (from "
             f"{format_time(worst.window_start, worst.wall_clock, worst.uptime_seconds)}) the "

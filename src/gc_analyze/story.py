@@ -85,14 +85,23 @@ def _memory_steps(summary: GCSummary, by_code: dict[str, Finding]) -> list[str]:
         )
     peak = summary.peak_post_full_old
     if "heap_occupancy" in by_code:
-        steps.append(
-            f"The old generation had little room left: {peak.pct_of_capacity:.0f}% was still in "
-            f"use right after a Full GC ({floor_when(peak)})."
-            if peak is not None
+        if (
+            peak is not None
             and peak.pct_of_capacity is not None
-            and peak.pct_of_capacity >= summary.thresholds.heap_warning_percentage
-            else "Most of the heap was still in use right after a Full GC."
-        )
+            and peak.pct_of_capacity > summary.thresholds.heap_warning_percentage
+        ):
+            steps.append(
+                f"The old generation had little room left: {peak.pct_of_capacity:.0f}% was still "
+                f"in use right after a Full GC ({floor_when(peak)})."
+            )
+        elif any(
+            f.measurement == "post-Full-GC heap occupancy"
+            and (f.pct_of_capacity or 0.0) > summary.thresholds.heap_warning_percentage
+            for f in trend.floors
+        ):
+            steps.append("Most of the heap was still in use right after a Full GC.")
+        else:
+            steps.append("Most of the space was still in use right after comparable collections.")
     return steps
 
 

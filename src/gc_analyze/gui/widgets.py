@@ -158,22 +158,32 @@ class BarList(QWidget):
     def paintEvent(self, event: QPaintEvent) -> None:
         if not self.bars:
             return
+        rect = event.rect()
+        first = max(0, rect.top() // self.ROW_HEIGHT)
+        last = min(len(self.bars), rect.bottom() // self.ROW_HEIGHT + 2)
+        if first >= last:
+            return
+        visible_bars = self.bars[first:last]
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         metrics = self.fontMetrics()
-        # The advance is rounded to whole pixels; without slack the widest label is cut short
-        widest_label = max(metrics.horizontalAdvance(bar.label) for bar in self.bars) + 4
-        label_width = min(widest_label, self.width() * 2 // 5)
-        text_width = max(metrics.horizontalAdvance(bar.text) for bar in self.bars)
+        # Measure visible rows (plus a bounded sample) so tens of thousands of histogram bars
+        # stay responsive on repaint and scroll.
+        measured = visible_bars if len(self.bars) > 200 else self.bars
+        widest_label = max(metrics.horizontalAdvance(bar.label) for bar in measured) + 4
+        text_width = max(metrics.horizontalAdvance(bar.text) for bar in measured) + 4
+        label_cap = max(40, (self.width() - text_width - 3 * self.GAP - 20) // 2)
+        label_width = min(widest_label, self.width() * 2 // 5, label_cap)
         left = label_width + self.GAP
-        room = max(20, self.width() - left - text_width - 2 * self.GAP)
+        room = max(8, self.width() - left - text_width - 2 * self.GAP)
         largest = max(max(bar.value, bar.track or 0.0) for bar in self.bars) or 1.0
         ink = self.palette().color(QPalette.ColorRole.WindowText)
         fill = QColor(self._color)
         pale = QColor(self._color)
         pale.setAlpha(60)
         middle = Qt.AlignmentFlag.AlignVCenter
-        for index, bar in enumerate(self.bars):
+        for offset, bar in enumerate(visible_bars):
+            index = first + offset
             top = index * self.ROW_HEIGHT
             label = metrics.elidedText(bar.label, Qt.TextElideMode.ElideRight, label_width)
             painter.setPen(ink)
@@ -196,9 +206,11 @@ class BarList(QWidget):
                 )
                 end = max(end, left + width)
             painter.setPen(ink)
+            avail = max(0.0, self.width() - (end + self.GAP))
+            shown_text = metrics.elidedText(bar.text, Qt.TextElideMode.ElideRight, int(avail))
             painter.drawText(
-                QRectF(end + self.GAP, top, text_width + self.GAP, self.ROW_HEIGHT),
+                QRectF(end + self.GAP, top, avail, self.ROW_HEIGHT),
                 int(Qt.AlignmentFlag.AlignLeft | middle),
-                bar.text,
+                shown_text,
             )
         painter.end()

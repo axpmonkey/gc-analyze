@@ -14,8 +14,7 @@ from typing import Literal
 from pydantic import BaseModel
 
 from . import __version__
-from .coverage import UNPARSED_WARNING_THRESHOLD_PCT
-from .findings import Status, build_diagnosis, build_findings, overall_status
+from .findings import Status, build_diagnosis, build_findings, report_status
 from .html_report import clean_section, log_name_cleaner, render_html
 from .markdown import render_brief_markdown, render_markdown
 from .models import (
@@ -75,10 +74,10 @@ def exit_code(findings: list[Finding], unparsed_pct: float) -> int:
 
     The same findings the report lists decide the code: informational findings do not count.
     """
-    status = overall_status(findings)
+    status = report_status(findings, unparsed_pct)
     if status == "critical":
         return EXIT_CRITICAL
-    if status == "warning" or unparsed_pct > UNPARSED_WARNING_THRESHOLD_PCT:
+    if status == "warning":
         return EXIT_WARNING
     return EXIT_OK
 
@@ -99,9 +98,7 @@ class AnalysisReport:
     def document(self) -> ReportDocument:
         """The report as data."""
         result = self.result
-        status = overall_status(self.findings)
-        if status == "ok" and result.coverage.unparsed_percentage > UNPARSED_WARNING_THRESHOLD_PCT:
-            status = "warning"
+        status = report_status(self.findings, result.coverage.unparsed_percentage)
         return ReportDocument(
             inputs=[str(loaded.path) for loaded in result.files],
             gc_type=result.gc_type,

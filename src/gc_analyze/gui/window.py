@@ -12,6 +12,7 @@ from typing import cast, override
 from PySide6.QtCore import QObject, QRunnable, QSettings, Qt, QThreadPool, Signal, Slot
 from PySide6.QtGui import (
     QAction,
+    QCloseEvent,
     QDragEnterEvent,
     QDropEvent,
     QGuiApplication,
@@ -36,7 +37,7 @@ from PySide6.QtWidgets import (
 
 from ..analysis import format_duration
 from ..atomic import write_text_atomic
-from ..findings import overall_status
+from ..findings import report_status
 from ..models import DiagnosticThresholds, GCEvent
 from ..outputs import AnalysisReport, build_report
 from ..pipeline import AnalysisResult, analyze_loaded, load_files
@@ -238,6 +239,9 @@ class MainWindow(QMainWindow):
         self._pages = QStackedWidget()
         self._paths: list[Path] = []
         self._request = 0
+        self._selected_segment = "latest"
+        self._requested_segment = "latest"
+        self._loading = False
         self._time_range: TimeRange | None = None  # part of the log being shown, None for all
         self._requested_range: TimeRange | None = None
         self._whole_log: LoadedAnalysis | None = None  # to go back to without reading it again
@@ -478,9 +482,16 @@ class MainWindow(QMainWindow):
         """Analyze ``paths``, or one time range of them, in the background and show the result."""
         self._request += 1
         self._paths = paths
+        self._requested_segment = segment
         self._requested_range = time_range
+        self._loading = True
         if time_range is None:
             self._whole_log = None
+        self.export_action.setEnabled(False)
+        self.run_choice.setEnabled(False)
+        self.workload_choice.setEnabled(False)
+        self.analyze_range_action.setEnabled(False)
+        self.whole_log_action.setEnabled(False)
         signature = _paths_signature(paths)
         cached = (
             self._cached_files[1]
@@ -511,8 +522,11 @@ class MainWindow(QMainWindow):
         self._tasks.pop(request, None)
         if request != self._request:
             return  # another log was opened in the meantime
+        self._loading = False
+        self.workload_choice.setEnabled(True)
         if loaded.signature is not None:
             self._cached_files = (loaded.signature, loaded.files)
+        self._selected_segment = self._requested_segment
         self._time_range = self._requested_range
         if self._time_range is None:
             self._whole_log = loaded
@@ -521,8 +535,14 @@ class MainWindow(QMainWindow):
     @Slot()
     def _update_range_actions(self) -> None:
         """Offer the range analysis only when it would do something, and say why it cannot."""
+        if self._loading or self.report is None:
+            self.whole_log_action.setEnabled(False)
+            self.analyze_range_action.setEnabled(False)
+            return
         data = self.timeline.data
-        self.whole_log_action.setEnabled(self._time_range is not None)
+        self.whole_log_action.setEnabled(
+            self._time_range is not None and self._whole_log is not None
+        )
         if data is not None and not data.wall_clock:
             self.analyze_range_action.setEnabled(False)
             self.analyze_range_action.setToolTip("This log has no dates to select a range by")
@@ -538,7 +558,7 @@ class MainWindow(QMainWindow):
         data, visible = self.timeline.data, self.timeline.zoomed_range()
         if data is None or visible is None or not data.wall_clock:
             return
-        time_range = TimeRange.around(*visible, data.utc_offset_seconds)
+        time_range = TimeRange.around(*visible, data.utc_offset_at(visible[0]))
         self.open_logs(self._paths, str(self.run_choice.currentData()), time_range)
 
     @Slot()
@@ -566,7 +586,9 @@ class MainWindow(QMainWindow):
         self.report = loaded.report
         self._fill_tabs(loaded.report)
         self.export_action.setEnabled(True)
-        status = overall_status(loaded.report.findings)
+        status = report_status(
+            loaded.report.findings, loaded.report.result.coverage.unparsed_percentage
+        )
         self.status.setText(STATUS_TEXT[status])
         self.status.setProperty("status", status)
         self.status.style().polish(self.status)  # style sheet rules depend on the property
@@ -578,15 +600,26 @@ class MainWindow(QMainWindow):
         self._tasks.pop(request, None)
         if request != self._request:
             return
-        if self._requested_range is not None:  # what was on screen before still stands
+        self._loading = False
+        self.workload_choice.setEnabled(True)
+        if self._requested_range is not None and self.report is not None:
             self._requested_range = self._time_range
             self._pages.setCurrentIndex(1)
+            self.export_action.setEnabled(True)
+            self.run_choice.setEnabled(self.run_choice.count() > 1)
+            self._update_range_actions()
             self.readout.setText(f"Could not analyze this range: {text}")
             self.analysis_failed.emit(text)
             return
         self.report = None
         self._time_range = None
+        self._requested_range = None
+        self._whole_log = None
+        self.timeline.set_data(None)
+        self.run_choice.clear()
+        self.run_choice.setEnabled(False)
         self.export_action.setEnabled(False)
+        self._update_range_actions()
         self.message.setText(f"Could not analyze this log.\n\n{text}\n\n{WELCOME_TEXT}")
         self.setWindowTitle("gc-analyze")
         self.analysis_failed.emit(text)
@@ -615,21 +648,45 @@ class MainWindow(QMainWindow):
         if not name:
             return
         path = Path(name)
-        if not path.suffix:
-            path = path.with_suffix(EXPORT_SUFFIXES.get(chosen, ".html"))
+        expected_suffix = EXPORT_SUFFIXES.get(chosen)
+        allowed = (".html", ".htm") if expected_suffix == ".html" else (expected_suffix,)
+        if (
+            expected_suffix
+            and path.suffix.lower() not in allowed
+            and (not path.suffix or path.suffix.lower() in {".html", ".htm", ".md", ".json"})
+        ):
+            path = path.with_suffix(expected_suffix)
+        fmt = (
+            "html"
+            if chosen in (HTML_FILES, HTML_NO_NAMES_FILES)
+            else "json"
+            if chosen == JSON_FILES
+            else "md"
+            if chosen == MARKDOWN_FILES
+            else None
+        )
         try:
-            self.export_report(path, hide_log_names=chosen == HTML_NO_NAMES_FILES)
+            self.export_report(path, hide_log_names=chosen == HTML_NO_NAMES_FILES, fmt=fmt)
         except OSError as exc:
             QMessageBox.warning(self, "Export report", str(exc))
 
-    def export_report(self, path: Path, *, hide_log_names: bool = False) -> None:
-        """Write the report on screen, in the format the file name asks for (else Markdown)."""
+    def export_report(
+        self, path: Path, *, hide_log_names: bool = False, fmt: str | None = None
+    ) -> None:
+        """Write the report on screen, in ``fmt`` or the format the file name asks for."""
         if self.report is None:
             return
-        match path.suffix.lower():
-            case ".html" | ".htm":
+        resolved = fmt or (
+            "html"
+            if path.suffix.lower() in {".html", ".htm"}
+            else "json"
+            if path.suffix.lower() == ".json"
+            else "md"
+        )
+        match resolved:
+            case "html":
                 text = self.report.html(hide_log_names=hide_log_names)
-            case ".json":
+            case "json":
                 text = self.report.json()
             case _:
                 text = self.report.markdown()
@@ -641,21 +698,26 @@ class MainWindow(QMainWindow):
         for run in result.segments:
             self.run_choice.addItem(f"{run.index} ({run.events:,} pauses)", str(run.index))
         # Runs that only have uptime all start at zero, so they cannot share one time axis
-        if len(result.segments) > 1 and all(run.wall_clock for run in result.segments):
+        can_all = len(result.segments) > 1 and all(run.wall_clock for run in result.segments)
+        if can_all:
             self.run_choice.addItem("All runs", "all")
-        current = "all" if len(shown) > 1 else str(next(iter(shown)))
+        if can_all and (self._selected_segment == "all" or len(shown) > 1):
+            current = "all"
+        else:
+            current = str(next(iter(shown)))
         self.run_choice.setCurrentIndex(self.run_choice.findData(current))
         self.run_choice.setEnabled(self.run_choice.count() > 1)
 
     @Slot()
     def _workload_chosen(self) -> None:
         # Rebuild the whole run so leaving a zoomed range cannot restore stale limits.
-        if self._paths:
+        if self._paths and not self._loading:
             self.open_logs(self._paths, segment=str(self.run_choice.currentData() or "latest"))
 
     @Slot()
     def _run_chosen(self) -> None:
-        self.open_logs(self._paths, segment=str(self.run_choice.currentData()))
+        if self._paths and not self._loading:
+            self.open_logs(self._paths, segment=str(self.run_choice.currentData()))
 
     # ---------------------------------------------------------------- window events
 
@@ -664,7 +726,22 @@ class MainWindow(QMainWindow):
         self._apply_theme(current_theme())
         self.timeline.set_theme(current_theme())
         if self.report is not None:
+            pause_kind = self.pauses_page.kind.currentText()
+            pause_width = self.pauses_page.range_ms.value()
+            event_kind = self.events_page.kind.currentText()
             self._fill_tabs(self.report)
+            if self.pauses_page.kind.findText(pause_kind) >= 0:
+                self.pauses_page.kind.setCurrentText(pause_kind)
+                self.pauses_page.range_ms.setValue(pause_width)
+            if self.events_page.kind.findText(event_kind) >= 0:
+                self.events_page.kind.setCurrentText(event_kind)
+                self.events_page.kind.activated.emit(self.events_page.kind.currentIndex())
+
+    @override
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._request += 1
+        QThreadPool.globalInstance().waitForDone()
+        super().closeEvent(event)
 
     def _apply_theme(self, theme: Theme) -> None:
         self.setStyleSheet(style_sheet(theme))
@@ -688,9 +765,12 @@ class MainWindow(QMainWindow):
 def describe_analysis(result: AnalysisResult, data: TimelineData) -> str:
     """Collector, pauses, span and overhead, plus how much of the log was not understood."""
     summary = result.summary
+    span_seconds = (
+        summary.runtime_seconds if summary.runtime_seconds > 0 else (data.end - data.start)
+    )
     parts = [
         result.gc_type,
-        f"{summary.total_event_count:,} pauses in {format_duration(data.end - data.start)}",
+        f"{summary.total_event_count:,} pauses in {format_duration(span_seconds)}",
         f"longest {format_duration(summary.overall_pauses.maximum)}",
     ]
     if summary.overhead_measured:

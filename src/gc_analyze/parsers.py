@@ -898,6 +898,8 @@ class UnifiedGCParser:
     def __init__(self, gc_type_name: str = "G1 GC") -> None:
         self.gc_type_name = gc_type_name
         self.last_region_size_kb: int | None = None
+        # Region sizes seen per local run inside this file (0-based run index -> KB)
+        self.region_sizes_by_event_index: list[tuple[int, int]] = []
         # Detail lines left at the end of a rotated file whose Pause line starts the next file
         self.tail_pending: dict[int, list[DetailUpdate]] = {}
 
@@ -907,7 +909,9 @@ class UnifiedGCParser:
         by_id: dict[int, PauseRecord] = {}
         pending: dict[int, list[DetailUpdate]] = {}  # detail lines before their pause line
         region_size_kb: int | None = None
+        region_seen_before_pause = False
         restarts = RestartDetector()
+        self.region_sizes_by_event_index = []
 
         for index, line in enumerate(log_lines):
             if not line.startswith("["):
@@ -922,13 +926,17 @@ class UnifiedGCParser:
             if reason := restarts.restarted(text, prefix.uptime, prefix.pid):
                 by_id.clear()
                 pending.clear()
-                if reason != "header":
+                # Keep region_size_kb on a "header" restart only if it was logged right before
+                # this header (with no pauses in between), never from an earlier run.
+                if reason != "header" or not region_seen_before_pause:
                     region_size_kb = None
+                region_seen_before_pause = False
             if not message.startswith("GC("):
                 if region_match := UNIFIED_REGION_SIZE_RE.search(message):
                     region_size_kb = parse_size_to_kb(
                         region_match.group("size") + region_match.group("unit")
                     )
+                    region_seen_before_pause = True
                 continue
 
             if (match := UNIFIED_PAUSE_RE.match(message)) and (
@@ -940,8 +948,11 @@ class UnifiedGCParser:
                 event.gc_id = gc_id
                 for apply in pending.pop(gc_id, []):
                     apply(event)
+                if region_size_kb is not None:
+                    self.region_sizes_by_event_index.append((len(events), region_size_kb))
                 events.append(event)
                 by_id[gc_id] = event
+                region_seen_before_pause = False
                 continue
 
             if phase_match := _UNIFIED_PHASE_START_RE.match(message):

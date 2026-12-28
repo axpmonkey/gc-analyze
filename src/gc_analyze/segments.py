@@ -14,10 +14,14 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
-from .jvm_runs import pid_changed, uptime_went_back
+from .jvm_runs import UPTIME_RESTART_TOLERANCE_SECONDS, pid_changed, uptime_went_back
 from .models import CandidateCoverage, GCEvent, SegmentInfo, SideRecord
 from .parsers import GCParser
 from .scan import FileScan
+
+# Generous tolerance for NTP drift on implied JVM boot time (timestamp - uptime) before
+# concluding two headerless rotated files came from different JVMs or runs.
+BOOT_TIME_DRIFT_TOLERANCE_SECONDS = 60.0
 
 
 @dataclass
@@ -79,9 +83,18 @@ def _continues(previous: GCEvent, event: GCEvent) -> bool:
     if pid_changed(previous.pid, event.pid):
         return False
     if previous.uptime_seconds is not None and event.uptime_seconds is not None:
-        return not uptime_went_back(previous.uptime_seconds, event.uptime_seconds)
+        if uptime_went_back(previous.uptime_seconds, event.uptime_seconds):
+            return False
+        if previous.wall_clock and event.wall_clock:
+            prev_boot = previous.timestamp.timestamp() - previous.uptime_seconds
+            curr_boot = event.timestamp.timestamp() - event.uptime_seconds
+            if abs(curr_boot - prev_boot) > BOOT_TIME_DRIFT_TOLERANCE_SECONDS:
+                return False
+        return True
     if previous.wall_clock and event.wall_clock:
-        return event.timestamp >= previous.timestamp
+        return (previous.timestamp - event.timestamp).total_seconds() <= (
+            UPTIME_RESTART_TOLERANCE_SECONDS
+        )
     return True
 
 
@@ -95,13 +108,15 @@ def assign_segments(files: list[LoadedFile]) -> tuple[list[GCEvent], list[Segmen
     tagged: list[GCEvent] = []
     for loaded in files:
         headers = loaded.header_line_numbers
+        header_index = 0
         file_events: list[GCEvent] = []
         prior_line = 0
         for event in loaded.events:
             this_line = event.line_number or 0
-            if previous is not None and (
-                not _continues(previous, event) or any(prior_line < h < this_line for h in headers)
-            ):
+            while header_index < len(headers) and headers[header_index] <= prior_line:
+                header_index += 1
+            header_between = header_index < len(headers) and headers[header_index] < this_line
+            if previous is not None and (not _continues(previous, event) or header_between):
                 segment += 1
             segmented = event if event.segment == segment else replace(event, segment=segment)
             file_events.append(segmented)

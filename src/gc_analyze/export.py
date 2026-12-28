@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import UTC
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from .analysis import classify_full_gc_cause
-from .atomic import write_text_atomic
+from .atomic import write_chunks_atomic
 from .models import GCEvent
 
 
@@ -33,6 +35,17 @@ def event_level(event: GCEvent) -> str:
     return "WARN" if trouble else "INFO"
 
 
+@lru_cache(maxsize=512)
+def _event_template_and_signature(gc_kind: str, cause: str, level: str) -> tuple[str, str]:
+    template = f"GC pause {gc_kind} ({cause}) <*> ms"
+    signature = "gc:" + level + ":" + hashlib.sha1(template.encode()).hexdigest()[:12]
+    return template, signature
+
+
+def _utc_iso_ms(moment: datetime) -> str:
+    return moment.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
 def event_record(event: GCEvent, *, host: str | None, max_heap_kb: int | None) -> dict[str, Any]:
     """Shared-format record for one pause."""
     if not event.wall_clock:
@@ -41,9 +54,8 @@ def event_record(event: GCEvent, *, host: str | None, max_heap_kb: int | None) -
         )
     level = event_level(event)
     cause = event.cause or "cause not logged"
-    template = f"GC pause {event.gc_kind} ({cause}) <*> ms"
-    signature = "gc:" + level + ":" + hashlib.sha1(template.encode()).hexdigest()[:12]
-    ts = event.timestamp.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    template, signature = _event_template_and_signature(event.gc_kind, cause, level)
+    ts = _utc_iso_ms(event.timestamp)
     duration_ms = round(event.pause_time_seconds * 1000, 3)
     attrs: dict[str, Any] = {
         "kind": event.gc_kind,
@@ -55,8 +67,8 @@ def event_record(event: GCEvent, *, host: str | None, max_heap_kb: int | None) -
         "old_after_kb": event.old_after_kb,
         "uptime_s": event.uptime_seconds,
         "segment": event.segment,
-        "pause_start": event.pause_start.astimezone(UTC).isoformat(),
-        "pause_end": event.pause_end.astimezone(UTC).isoformat(),
+        "pause_start": _utc_iso_ms(event.pause_start),
+        "pause_end": _utc_iso_ms(event.pause_end),
     }
     if event.gc_kind == "Full":
         attrs["full_gc_category"] = classify_full_gc_cause(event.cause)
@@ -100,13 +112,18 @@ def export_events(
     max_heap_kb: int | None = None,
     max_heap_by_segment: dict[int, int | None] | None = None,
 ) -> int:
-    """Write events as JSON lines; returns the number written."""
+    """Stream events as JSON lines into an atomic file; returns the number written."""
     capacities = max_heap_by_segment or {}
-    records = [
-        event_record(event, host=host, max_heap_kb=capacities.get(event.segment, max_heap_kb))
-        for event in events
-    ]
-    write_text_atomic(
-        path, "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in records)
-    )
-    return len(records)
+    written = 0
+
+    def lines() -> Iterator[str]:
+        nonlocal written
+        for event in events:
+            record = event_record(
+                event, host=host, max_heap_kb=capacities.get(event.segment, max_heap_kb)
+            )
+            written += 1
+            yield json.dumps(record, ensure_ascii=False) + "\n"
+
+    write_chunks_atomic(path, lines())
+    return written

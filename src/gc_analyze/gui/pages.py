@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 
 from PySide6.QtCore import QModelIndex, Qt, Signal, Slot
 from PySide6.QtWidgets import (
@@ -49,6 +50,11 @@ def format_ms(seconds: float) -> str:
     """'0.642 ms', '60.7 ms', '162,378 ms': comparable down a column."""
     ms = seconds * 1000
     return f"{ms:,.3f} ms" if ms < 10 else f"{ms:,.1f} ms"
+
+
+def format_total_pause(seconds: float) -> str:
+    """Seconds when >= 1 s, else ms so small totals never display as 0.00 s."""
+    return format_ms(seconds) if 0 < seconds < 1 else f"{seconds:,.2f} s"
 
 
 def format_size(kb: int | None) -> str:
@@ -206,7 +212,7 @@ class CausesPage(BarsPage[CauseTotals]):
                 ),
                 Column(
                     "Total",
-                    lambda row: f"{row.total_seconds:,.2f} s",
+                    lambda row: format_total_pause(row.total_seconds),
                     lambda row: row.total_seconds,
                 ),
             ],
@@ -221,7 +227,7 @@ class CausesPage(BarsPage[CauseTotals]):
             Bar(
                 row.cause,
                 row.total_seconds,
-                f"{row.total_seconds:,.2f} s ({_percent(row.share_percentage)})",
+                f"{format_total_pause(row.total_seconds)} ({_percent(row.share_percentage)})",
             )
             for row in rows
         ]
@@ -284,7 +290,6 @@ class EventsPage(QWidget):
         self.table: QTableView = table_view(self.model)
         self.kind = ChoiceBox()
         self.kind.activated.connect(self._kind_chosen)
-        self.table.activated.connect(self._row_activated)
         self.table.doubleClicked.connect(self._row_activated)
         controls = QHBoxLayout()
         controls.addWidget(QLabel("Show"))
@@ -300,6 +305,8 @@ class EventsPage(QWidget):
         self._events = report.result.events
         list_kinds(self.kind, self._events)
         self._kind_chosen()
+        # Hide the trailing File column when only one input file is loaded.
+        self.table.setColumnHidden(10, len(report.result.files) <= 1)
         self.table.resizeColumnsToContents()
 
     @Slot()
@@ -363,5 +370,11 @@ def _event_columns() -> list[Column[GCEvent]]:
             "Log line",
             lambda event: "-" if event.line_number is None else f"{event.line_number:,}",
             lambda event: event.line_number,
+        ),
+        Column(
+            "File",
+            lambda event: Path(event.source_file).name if event.source_file else "-",
+            lambda event: Path(event.source_file).name if event.source_file else None,
+            is_number=False,
         ),
     ]

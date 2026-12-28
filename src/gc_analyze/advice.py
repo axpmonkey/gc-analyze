@@ -178,7 +178,8 @@ ADVICE: dict[str, Advice] = {
         "Objects larger than half a region are humongous: they are allocated straight into the "
         "old generation as whole contiguous regions. When humongous regions are many compared "
         "with old regions, the documented remedy is to increase -XX:G1HeapRegionSize so fewer "
-        "objects are humongous (a power of 2 from 1 to 32 MiB), or to increase the heap",
+        "objects are humongous (a power of 2 from 1 to 32 MiB, or up to 512 MiB on JDK 18+), "
+        "or to increase the heap",
         G1_TUNING,
     ),
     "g1_remark": Advice(
@@ -330,6 +331,12 @@ JAVA8_ADVICE: dict[str, Advice] = {
         f"{ADVICE['g1_young_pause'].text}. On Java 8 both flags are experimental and need "
         "-XX:+UnlockExperimentalVMOptions",
         f"{G1_TUNING}; {G1_TUNING_8}",
+    ),
+    "selecting_collector": Advice(
+        "The parallel collector is the documented choice when peak throughput comes first and "
+        "pauses of one second or longer are acceptable. When response time matters more than "
+        "throughput on Java 8, select G1 (-XX:+UseG1GC) or CMS (-XX:+UseConcMarkSweepGC)",
+        f"{CONSIDERATIONS_8}; {G1_TUNING_8}",
     ),
 }
 

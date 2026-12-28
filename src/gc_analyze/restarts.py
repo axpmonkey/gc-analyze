@@ -32,20 +32,32 @@ type ObservedBounds = dict[int, tuple[datetime, datetime]]
 
 
 def _is_startup_line(line: str) -> bool:
-    """Java 8 prints these before the "CommandLine flags:" line that starts the new run."""
-    return line.startswith("Memory: ") or (" VM (" in line and " JRE (" in line)
+    """Startup lines printed before the collector/flags announcement that starts a new run."""
+    return (
+        line.startswith("Memory: ")
+        or (" VM (" in line and " JRE (" in line)
+        or "[gc,init" in line
+        or "Heap region size:" in line
+        or "Heap Region Size:" in line
+        or "Heap address:" in line
+    )
 
 
 def _lines_before(loaded: LoadedFile, positions: set[int]) -> dict[int, list[tuple[int, str]]]:
     """The last lines before each 0-based position, read in one pass over the file."""
     found: dict[int, list[tuple[int, str]]] = {}
+    if not positions:
+        return found
+    max_position = max(positions)
     recent: deque[tuple[int, str]] = deque(maxlen=TRUNCATION_TAIL_LINES)
     with open_log(loaded.path) as handle:
         for index, line in enumerate(handle):
             if index in positions:
                 found[index] = list(recent)
+            if index >= max_position:
+                break
             recent.append((index, line.rstrip("\r\n")))
-    if loaded.total_lines in positions:
+    if loaded.total_lines in positions and loaded.total_lines not in found:
         found[loaded.total_lines] = list(recent)
     return found
 
@@ -57,12 +69,18 @@ def unfinished_records(ranges: RunRanges, runs: list[int]) -> dict[int, str]:
     for loaded, _, end in ends.values():
         by_file.setdefault(id(loaded), (loaded, set()))[1].add(end)
     tails = {key: _lines_before(loaded, wanted) for key, (loaded, wanted) in by_file.items()}
+    parsed_by_file = {
+        key: {(event.line_number or 0) - 1 for event in loaded.events}
+        for key, (loaded, _) in by_file.items()
+    }
     records: dict[int, str] = {}
     for run, (loaded, start, end) in ends.items():
         tail = [(index, line) for index, line in tails[id(loaded)][end] if index >= start]
+        while tail and not tail[-1][1].strip():
+            tail.pop()
         while tail and _is_startup_line(tail[-1][1]) and not is_gc_candidate_line(tail[-1][1]):
             tail.pop()
-        parsed = {(event.line_number or 0) - 1 for event in loaded.events}
+        parsed = parsed_by_file[id(loaded)]
         index = find_truncated_final_record(tail, parsed.__contains__)
         if index is not None:
             records[run] = next(line.strip() for position, line in tail if position == index)
@@ -124,8 +142,8 @@ def _restart(
         restart.started_at, restart.last_seen_at = started, last_seen
         restart.gap_seconds = (started - last_seen).total_seconds()
         if last.uptime_seconds is not None:
-            restart.previous_run_uptime_seconds = (
-                last.uptime_seconds + (last_seen - last.timestamp).total_seconds()
+            restart.previous_run_uptime_seconds = max(
+                0.0, last.uptime_seconds + (last_seen - last.timestamp).total_seconds()
             )
     if (sized := next((e for e in reversed(before) if e.has_heap_data), None)) is not None:
         restart.heap_after_kb = sized.heap_after_kb
@@ -155,7 +173,10 @@ def find_restarts(
     for position, run in enumerate(runs[1:], start=1):
         first = events_by_run[run][0]
         previous = runs[position - 1]
-        if all(events_by_run[r][-1].wall_clock for r in runs[: position + 1]):
+        if all(
+            events_by_run[r][0].wall_clock and events_by_run[r][-1].wall_clock
+            for r in runs[: position + 1]
+        ):
             previous = max(runs[:position], key=lambda r: events_by_run[r][-1].pause_end)
             overlap = events_by_run[previous][-1].pause_end - _started_at(first, observed.get(run))
             if overlap.total_seconds() > OVERLAP_TOLERANCE_SECONDS:

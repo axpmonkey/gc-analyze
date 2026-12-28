@@ -102,11 +102,23 @@ def _time_ticks(
     times = offset_times or []
     values = offset_values or []
     for number in range(MAX_TIME_TICKS + 2):
-        utc_moment = first + number * step - offset
+        local_target = first + number * step
+        utc_moment = local_target - offset
+        if dated and times:
+            local_offset = _offset_at(utc_moment, times, values, offset)
+            if step >= 86400:
+                # Re-align daily ticks to local midnight after a DST transition so date labels
+                # ("29 Oct", "5 Nov") are never replaced by "23:00" / "01:00".
+                utc_moment = local_target - local_offset
+                local_offset = _offset_at(utc_moment, times, values, offset)
+            label_local = utc_moment + local_offset
+        else:
+            label_local = utc_moment + (offset if dated else 0.0)
+        if utc_moment < start:
+            continue
         if utc_moment > end:
             break
-        local_offset = _offset_at(utc_moment, times, values, offset) if dated else 0.0
-        ticks.append((utc_moment, _tick_text(utc_moment + local_offset, step, dated=dated)))
+        ticks.append((utc_moment, _tick_text(label_local, step, dated=dated)))
     return ticks
 
 
@@ -201,15 +213,15 @@ def _pause_panel(events: list[GCEvent], span: Point) -> list[str]:
     longest = max(event.pause_time_seconds for event in events)
     scale = Scale(*span, max(longest * 1.08, 1e-6), PAUSE_TOP, PAUSE_BOTTOM)
     parts = _grid(scale, "Pause (s)")
+    by_kind: dict[str, dict[int, Point]] = {}
+    for event in events:
+        columns = by_kind.setdefault(event.gc_kind, {})
+        point = (scale.x(event.pause_start.timestamp()), scale.y(event.pause_time_seconds))
+        column = int(point[0])
+        if column not in columns or point[1] < columns[column][1]:
+            columns[column] = point
     for kind in sorted(GC_KINDS, key=lambda name: name == "Full"):  # Full GCs on top
-        columns: dict[int, Point] = {}
-        for event in events:
-            if event.gc_kind != kind:
-                continue
-            point = (scale.x(event.pause_start.timestamp()), scale.y(event.pause_time_seconds))
-            column = int(point[0])
-            if column not in columns or point[1] < columns[column][1]:
-                columns[column] = point
+        columns = by_kind.get(kind)
         if columns:
             shapes = "".join(mark(kind, x, y) for x, y in columns.values())
             parts.append(f'<path class="{kind_class(kind)}" d="{shapes}"/>')
