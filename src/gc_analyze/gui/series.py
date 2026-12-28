@@ -158,6 +158,58 @@ def downsample_peak(
     return np.concatenate(out_x), np.concatenate(out_y)
 
 
+def thin_scatter_points(
+    x: FloatArray, y: FloatArray, max_buckets: int = 1500, *, keep_min: bool = False
+) -> tuple[FloatArray, FloatArray]:
+    """Keep the longest point per time bucket (and shortest when ``keep_min`` is set).
+
+    Preserves exact ``(x, y)`` coordinates of real pauses without synthesizing points, so
+    zoomed-out views of 100k+ pauses stay responsive without hiding spikes.
+    """
+    if x.size <= max_buckets * 2 or max_buckets <= 0:
+        return x, y
+    finite = np.isfinite(x) & np.isfinite(y)
+    if not finite.all():
+        x, y = x[finite], y[finite]
+        if x.size <= max_buckets * 2:
+            return x, y
+    if x.size > 1 and not bool(np.all(np.diff(x) >= 0)):
+        order = np.argsort(x, kind="stable")
+        x, y = x[order], y[order]
+    low, high = float(x[0]), float(x[-1])
+    span = high - low
+    if span <= 0:
+        best = int(np.argmax(y))
+        if keep_min:
+            low_idx = int(np.argmin(y))
+            if low_idx != best:
+                chosen_pair = sorted((low_idx, best))
+                return x[chosen_pair], y[chosen_pair]
+        return x[best : best + 1], y[best : best + 1]
+    bucket = np.minimum(((x - low) / span * max_buckets).astype(np.int64), max_buckets - 1)
+    change = np.flatnonzero(bucket[1:] != bucket[:-1]) + 1
+    starts = np.concatenate(([0], change))
+    ends = np.concatenate((change, [x.size]))
+    indices: list[int] = []
+    for start, end in zip(starts.tolist(), ends.tolist(), strict=True):
+        seg_y = y[start:end]
+        max_idx = start + int(np.argmax(seg_y))
+        if keep_min:
+            min_idx = start + int(np.argmin(seg_y))
+            if min_idx < max_idx:
+                indices.append(min_idx)
+                indices.append(max_idx)
+            elif min_idx > max_idx:
+                indices.append(max_idx)
+                indices.append(min_idx)
+            else:
+                indices.append(max_idx)
+        else:
+            indices.append(max_idx)
+    chosen = np.asarray(indices, dtype=np.intp)
+    return x[chosen], y[chosen]
+
+
 def _before_after_line(
     events: list[GCEvent], sizes: Callable[[GCEvent], SizePair]
 ) -> tuple[FloatArray, FloatArray]:
@@ -269,6 +321,11 @@ def _trend_line(
     floors = trend.trend_floors
     if trend.slope_mb_per_hour is None or len(floors) < 2:
         return _array([]), _array([])
+    if trend.step_change is not None and trend.direction == "growing":
+        after_time = floor_time(trend.step_change.after)
+        post = [floor for floor in floors if floor_time(floor) >= after_time]
+        if len(post) >= 2:
+            floors = post
     times = [floor_time(floor) for floor in floors]
     gb_per_second = trend.slope_mb_per_hour / 1024 / 3600
     center_time = median(times)

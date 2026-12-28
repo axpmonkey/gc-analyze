@@ -190,7 +190,7 @@ def pause_stats(values: list[float]) -> PauseStats:
 
 
 # Trend statistics run on at most this many points (pairwise work grows with the square)
-TREND_MAX_POINTS = 2500
+TREND_MAX_POINTS = 600
 # z for a two-sided 90% interval
 SEN_INTERVAL_Z = 1.645
 
@@ -229,12 +229,33 @@ def mann_kendall_variance(ys: list[float]) -> float:
 def mann_kendall(ys: list[float]) -> tuple[int, float]:
     """Mann-Kendall trend test on values in time order: (S, two-sided p-value).
 
-    S counts later-minus-earlier pairs that rise minus pairs that fall. The p-value uses the
-    normal approximation with continuity correction; with fewer than about 10 points it is
-    approximate, which is why callers also require a material effect size.
+    S counts later-minus-earlier pairs that rise minus pairs that fall, computed in
+    O(n log n) via a Fenwick tree over rank-compressed values (exact, including ties).
+    The p-value uses the normal approximation with continuity correction; with fewer than
+    about 10 points it is approximate, which is why callers also require a material effect size.
     """
-    n = len(ys)
-    s_statistic = sum((ys[j] > ys[i]) - (ys[j] < ys[i]) for i in range(n) for j in range(i + 1, n))
+    if len(ys) < 2:
+        return 0, 1.0
+    ranks = {value: index for index, value in enumerate(sorted(set(ys)), start=1)}
+    size = len(ranks)
+    tree = [0] * (size + 1)
+    seen_at_rank = [0] * (size + 1)
+    s_statistic = 0
+    for count_before, value in enumerate(ys):
+        rank = ranks[value]
+        less = 0
+        probe = rank - 1
+        while probe > 0:
+            less += tree[probe]
+            probe &= probe - 1
+        equal = seen_at_rank[rank]
+        greater = count_before - less - equal
+        s_statistic += less - greater
+        seen_at_rank[rank] = equal + 1
+        update = rank
+        while update <= size:
+            tree[update] += 1
+            update += update & -update
     variance = mann_kendall_variance(ys)
     if variance <= 0 or s_statistic == 0:
         return s_statistic, 1.0
@@ -554,6 +575,66 @@ def _retention_pattern(
         trend.direction = "stable"
 
 
+def _post_step_growth(
+    floors: list[FloorPoint],
+    step: FloorStep,
+    capacity: int | None,
+    minimum_step_basis: int | None,
+    thresholds: DiagnosticThresholds,
+) -> tuple[int, list[float], list[float], FloorTrend, float, float, float] | None:
+    """Assess whether floors continue growing linearly after a detected step jump."""
+    step_index = next((index for index, floor in enumerate(floors) if floor is step.after), None)
+    if step_index is None:
+        return None
+    post_floors = floors[step_index:]
+    if len(post_floors) < max(5, thresholds.min_floor_count):
+        return None
+    post_span_hours = (post_floors[-1].timestamp - post_floors[0].timestamp).total_seconds() / 3600
+    if post_span_hours < thresholds.min_floor_span_hours:
+        return None
+    post_sample = even_sample(post_floors)
+    post_xs = [(f.timestamp - post_floors[0].timestamp).total_seconds() / 3600 for f in post_sample]
+    if not any(post_span_hours / 3 <= x <= post_span_hours * 2 / 3 for x in post_xs):
+        return None
+    post_ys = [f.value_kb / 1024 for f in post_sample]
+    post_slopes = pairwise_slopes(post_xs, post_ys)
+    if not post_slopes:  # pragma: no cover - span check above guarantees spread
+        return None
+    post_slope = median(post_slopes)
+    if post_slope <= 0:
+        return None
+    _, post_p_value = mann_kendall(post_ys)
+    post_growth_mb = post_slope * post_span_hours
+    post_raw_low, post_raw_high = sen_slope_interval(post_slopes, mann_kendall_variance(post_ys))
+    post_minimum = (
+        capacity / 1024 * thresholds.trend_min_growth_capacity_percentage / 100
+        if capacity
+        else 0.2 * median(post_ys)
+    )
+    post_trend = FloorTrend(
+        assessed=True,
+        span_hours=post_span_hours,
+        trend_sample_size=len(post_sample),
+        slope_mb_per_hour=post_slope,
+        slope_low_mb_per_hour=post_raw_low,
+        slope_high_mb_per_hour=post_raw_high,
+        p_value=post_p_value,
+        growth_mb=post_growth_mb,
+        step_change=find_floor_step(post_floors, minimum_step_basis, thresholds),
+    )
+    _retention_pattern(
+        post_trend,
+        post_xs,
+        post_ys,
+        post_growth_mb >= post_minimum,
+        len(post_sample) >= 5 and post_p_value < thresholds.trend_p_value,
+        post_minimum,
+    )
+    if post_trend.direction != "growing":
+        return None
+    return step_index, post_xs, post_ys, post_trend, post_slope, post_raw_low, post_raw_high
+
+
 def compute_floor_trend(
     events: list[GCEvent],
     *,
@@ -562,6 +643,8 @@ def compute_floor_trend(
     thresholds: DiagnosticThresholds,
     side_records: list[SideRecord] | None = None,
     initial_heap_kb: int | None = None,
+    is_parallel: bool = False,
+    jvm_heap_config: JVMHeapConfig | None = None,
 ) -> FloorTrend:
     """Evaluate comparable post-collection occupancy samples from the latest run."""
     latest_segment = max((event.segment for event in events), default=1)
@@ -756,21 +839,60 @@ def compute_floor_trend(
     material = abs(trend.growth_mb) >= minimum
     significant = len(sample) >= 5 and p_value < thresholds.trend_p_value
     _retention_pattern(trend, xs, ys, material, significant, minimum)
+    forecast_xs, forecast_ys = xs, ys
+    forecast_slope, forecast_low, forecast_high = slope, raw_slope_low, raw_slope_high
+    post_step_index: int | None = None
+    if trend.step_change is not None:
+        post_growth = _post_step_growth(
+            floors, trend.step_change, capacity, minimum_step_basis, thresholds
+        )
+        if post_growth is not None:
+            (
+                post_step_index,
+                forecast_xs,
+                forecast_ys,
+                post_trend,
+                forecast_slope,
+                forecast_low,
+                forecast_high,
+            ) = post_growth
+            trend.span_hours = post_trend.span_hours
+            trend.trend_sample_size = post_trend.trend_sample_size
+            trend.slope_mb_per_hour = post_trend.slope_mb_per_hour
+            trend.slope_low_mb_per_hour = post_trend.slope_low_mb_per_hour
+            trend.slope_high_mb_per_hour = post_trend.slope_high_mb_per_hour
+            trend.p_value = post_trend.p_value
+            trend.growth_mb = post_trend.growth_mb
+            trend.residual_correlation = post_trend.residual_correlation
+            trend.pattern = post_trend.pattern
+            trend.direction = post_trend.direction
+            trend.forecast_limit = post_trend.forecast_limit
+            if capacity and post_trend.growth_mb is not None:
+                trend.slope_pct_per_hour = forecast_slope * 1024 / capacity * 100
+                trend.growth_pct_of_capacity = post_trend.growth_mb * 1024 / capacity * 100
     if trend.direction == "growing" and capacity and measurement in preferred:
         primary_limit = "old generation" if metric == "old" else "max heap"
         forecasts: dict[str, tuple[float, float | None] | None] = {
             primary_limit: _hours_until_full_from_slope(
-                ys, capacity / 1024, slope, raw_slope_low, raw_slope_high
+                forecast_ys, capacity / 1024, forecast_slope, forecast_low, forecast_high
             )
         }
         if measurement == "post-Full-GC heap occupancy" and not is_g1:
             full_gcs = [e for e in groups[measurement] if not _in_warmup(e, thresholds)]
+            if post_step_index is not None:
+                full_gcs = full_gcs[post_step_index:]
             sampled_full_gcs = even_sample(full_gcs)
             old_kb = [e.old_after_kb for e in sampled_full_gcs if e.old_after_kb is not None]
-            old_limit = _old_generation_limit_kb(groups[measurement], capacity, initial_heap_kb)
-            if old_limit and len(old_kb) == len(sample):
+            old_limit = _old_generation_limit_kb(
+                groups[measurement],
+                capacity,
+                initial_heap_kb,
+                is_parallel=is_parallel,
+                jvm_heap_config=jvm_heap_config,
+            )
+            if old_limit and len(old_kb) == len(forecast_xs):
                 forecasts["old generation"] = _hours_until_full(
-                    xs, [value / 1024 for value in old_kb], old_limit / 1024
+                    forecast_xs, [value / 1024 for value in old_kb], old_limit / 1024
                 )
         # Observed saturation remains actionable even when extrapolation is unsafe.
         known = {
@@ -790,21 +912,46 @@ def compute_floor_trend(
 
 
 def _old_generation_limit_kb(
-    full_gcs: list[GCEvent], max_heap_kb: int, initial_heap_kb: int | None
+    full_gcs: list[GCEvent],
+    max_heap_kb: int,
+    initial_heap_kb: int | None,
+    *,
+    is_parallel: bool = False,
+    jvm_heap_config: JVMHeapConfig | None = None,
 ) -> int | None:
     """The most the old generation can hold (not G1, whose generations have no fixed size).
 
-    A heap that starts at its maximum size has its final old generation from the start. One
-    that can still expand may enlarge it, up to the maximum heap less the young generation;
-    that ignores one survivor space, so it is never too low.
+    A heap that starts at its maximum size has its final old generation from the start unless
+    Parallel GC adaptive sizing can still rebalance young and old generations. When the heap
+    can expand or Parallel adaptive sizing is active with an unpinned young generation, old can
+    grow up to max heap less the young generation; that ignores one survivor space, so it is
+    never too low.
     """
     old_total = full_gcs[-1].old_total_kb
     if old_total is None:
         return None
-    if initial_heap_kb is not None and initial_heap_kb >= max_heap_kb:
+    young_fixed = (
+        jvm_heap_config is not None
+        and jvm_heap_config.new_size_bytes is not None
+        and jvm_heap_config.new_size_bytes == jvm_heap_config.max_new_size_bytes
+    )
+    adaptive_parallel = (
+        is_parallel
+        and not young_fixed
+        and (jvm_heap_config is None or jvm_heap_config.use_adaptive_size_policy is not False)
+    )
+    heap_fixed = initial_heap_kb is not None and initial_heap_kb >= max_heap_kb
+    if heap_fixed and not adaptive_parallel:
         return old_total
-    young_total = max((event.young_total_kb or 0 for event in full_gcs), default=0)
-    return max(old_total, max_heap_kb - young_total) if young_total else None
+    young_totals = [event.young_total_kb for event in full_gcs if event.young_total_kb]
+    if not young_totals:
+        return None
+    if heap_fixed and adaptive_parallel:
+        min_young = min(young_totals)
+        if jvm_heap_config is not None and jvm_heap_config.new_size_bytes is not None:
+            min_young = min(min_young, jvm_heap_config.new_size_bytes // 1024)
+        return max(old_total, max_heap_kb - min_young)
+    return max(old_total, max_heap_kb - max(young_totals))
 
 
 def _hours_until_full_from_slope(
@@ -1891,6 +2038,56 @@ def _ordered_allocation_rate(
     return allocated_kb / 1024 / running_seconds, basis, running_seconds
 
 
+def _ordered_promotion_rate(events: list[GCEvent]) -> float | None:
+    """Promotion rate (MiB/s of mutator time) over intervals ending in a measured Young GC.
+
+    Mixed and Full GCs reclaim old-generation memory while promoting, so intervals ending in
+    those pauses are excluded from both numerator and denominator rather than diluting the
+    rate with unmeasured mutator time. Non-collecting pauses (Remark, Cleanup, Initial Mark)
+    do not evacuate young, so mutator time around them accumulates into the next collecting
+    pause.
+    """
+    promoted_kb = 0
+    running_seconds = 0.0
+    segment: int | None = None
+    last_pause_end: datetime | None = None
+    has_collecting_start = False
+    cycle_running_seconds = 0.0
+    for event in events:
+        if event.segment != segment:
+            segment = event.segment
+            last_pause_end = event.pause_end
+            has_collecting_start = event.gc_kind in ("Young", "Mixed", "Full")
+            cycle_running_seconds = 0.0
+            continue
+        assert last_pause_end is not None
+        gap = (event.pause_start - last_pause_end).total_seconds()
+        if gap > 0:
+            cycle_running_seconds += gap
+        last_pause_end = max(last_pause_end, event.pause_end)
+        if event.gc_kind not in ("Young", "Mixed", "Full"):
+            continue
+        if (
+            has_collecting_start
+            and cycle_running_seconds > 0
+            and event.gc_kind == "Young"
+            and event.old_before_kb is not None
+            and event.old_after_kb is not None
+            and OLD_AFTER_ABOVE_CAPACITY not in event.data_inconsistencies
+        ):
+            promoted_kb += (
+                event.promoted_kb
+                if event.promoted_kb is not None
+                else max(0, event.old_after_kb - event.old_before_kb)
+            )
+            running_seconds += cycle_running_seconds
+        has_collecting_start = True
+        cycle_running_seconds = 0.0
+    if running_seconds <= 0:
+        return None
+    return promoted_kb / 1024 / running_seconds
+
+
 # ============================================================
 # SUMMARY
 # ============================================================
@@ -2151,20 +2348,31 @@ def build_comprehensive_summary(
             pauses_by_run.setdefault(event.segment, []).append((clipped_start, clipped_end))
             low, high = run_spans.get(event.segment, (clipped_start, clipped_end))
             run_spans[event.segment] = (min(low, clipped_start), max(high, clipped_end))
+    pause_run_spans = dict(run_spans)
     for segment, (first, last) in (observed_bounds or {}).items():
-        if origin is None or (lower is None and upper is None):
+        if origin is None:
             continue
         first_offset = (first - origin).total_seconds()
         last_offset = (last - origin).total_seconds()
         covered_start = first_offset if lower is None else max(lower, first_offset)
         covered_end = last_offset if upper is None else min(upper, last_offset)
         if covered_end >= covered_start:
-            run_spans[segment] = (covered_start, covered_end)
+            if lower is None and upper is None and segment in run_spans:
+                low, high = run_spans[segment]
+                run_spans[segment] = (min(low, covered_start), max(high, covered_end))
+            else:
+                run_spans[segment] = (covered_start, covered_end)
+    observed_extended = any(
+        segment not in pause_run_spans
+        or low < pause_run_spans[segment][0] - 1e-6
+        or high > pause_run_spans[segment][1] + 1e-6
+        for segment, (low, high) in run_spans.items()
+    )
     wall_clock = all(e.wall_clock for e in events)
     jvm_run_count = max(1, len(run_spans))
     merged_run_spans = merge_intervals(sorted(run_spans.values()))
     requested_covered: bool | None = None
-    window_basis = "observed pause span"
+    window_basis = "observed log span" if observed_extended else "observed pause span"
     if lower is not None or upper is not None:
         requested_covered = (
             bool(observed_bounds)
@@ -2189,7 +2397,8 @@ def build_comprehensive_summary(
     )
     runtime_seconds = (
         sum(high - low for low, high in run_spans.values())
-        if len(events) >= 2 or (observed_bounds and requested_covered is not None)
+        if len(events) >= 2
+        or (observed_bounds and (requested_covered is not None or observed_extended))
         else 0.0
     )
     runtime_hours = runtime_seconds / 3600
@@ -2411,6 +2620,8 @@ def build_comprehensive_summary(
             if jvm_heap_config and jvm_heap_config.initial_heap_size_bytes
             else None
         ),
+        is_parallel=gc_type == "Parallel GC",
+        jvm_heap_config=jvm_heap_config,
     )
     floor_trend.latest_run_only = jvm_run_count > 1
 
@@ -2505,8 +2716,10 @@ def build_comprehensive_summary(
         and OLD_AFTER_ABOVE_CAPACITY not in e.data_inconsistencies
     ]
     total_promoted_kb = sum(promotions)
+    run_ordered_events = events if jvm_run_count == 1 else in_run_order(events)
+    promotion_rate_mb_sec = _ordered_promotion_rate(run_ordered_events) if promotions else None
     alloc_rate, alloc_basis, running_seconds = _ordered_allocation_rate(
-        events if jvm_run_count == 1 else in_run_order(events), whole_heap=is_g1
+        run_ordered_events, whole_heap=is_g1
     )
     if is_g1 and alloc_basis == "whole heap":
         alloc_basis = "whole heap; estimates net growth including humongous allocations"
@@ -2675,11 +2888,7 @@ def build_comprehensive_summary(
         ineffective_full_gc_count=ineffective_full_gcs,
         avg_promotion_kb=mean(promotions) if promotions else 0.0,
         total_promoted_kb=total_promoted_kb,
-        promotion_rate_mb_sec=(
-            total_promoted_kb / 1024 / (runtime_seconds - total_gc_time)
-            if promotions and runtime_seconds > total_gc_time
-            else None
-        ),
+        promotion_rate_mb_sec=promotion_rate_mb_sec,
         allocation_rate_mb_sec=alloc_rate,
         allocation_basis=alloc_basis,
         period_stats=period_stats,

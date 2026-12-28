@@ -21,7 +21,15 @@ from ..analysis import format_duration, format_size_kb, format_time, window_name
 from ..models import GCEvent
 from ..restarts import describe_restart
 from .choices import CYCLES_KEY, FULL_GC_KEY, PAUSE_SYMBOLS, RESTART_KEY, Theme
-from .series import FloatArray, Panel, PlotSeries, TimelineData, downsample_peak, paused_share
+from .series import (
+    FloatArray,
+    Panel,
+    PlotSeries,
+    TimelineData,
+    downsample_peak,
+    paused_share,
+    thin_scatter_points,
+)
 
 PANEL_TITLES: dict[Panel, str] = {
     "heap": "Heap (GiB)",
@@ -201,6 +209,7 @@ class Timeline(QWidget):
         self.plots: dict[Panel, Any] = {}
         self.items: dict[str, list[Any]] = {}
         self._line_items: dict[str, tuple[PlotSeries, Any]] = {}
+        self._point_items: dict[str, tuple[PlotSeries, Any]] = {}
         self.crosshairs: dict[Panel, Any] = {}
         self._shown: frozenset[str] = frozenset()
         self._log_pauses = False
@@ -219,7 +228,13 @@ class Timeline(QWidget):
         for plot in self.plots.values():
             plot.setParent(None)
             plot.deleteLater()
-        self.plots, self.items, self._line_items, self.crosshairs = {}, {}, {}, {}
+        self.plots, self.items, self._line_items, self._point_items, self.crosshairs = (
+            {},
+            {},
+            {},
+            {},
+            {},
+        )
         if data is None:
             return
         for panel in PANEL_TITLES:
@@ -300,9 +315,12 @@ class Timeline(QWidget):
         elif series.style == "points":
             symbol = PAUSE_SYMBOLS.get(series.key, "o")
             y = np.maximum(series.y, LOG_FLOOR_SECONDS) if series.panel == "pauses" else series.y
+            dx, dy = thin_scatter_points(
+                series.x, y, keep_min=series.panel == "pauses" and self._log_pauses
+            )
             item = pg.PlotDataItem(
-                series.x,
-                y,
+                dx,
+                dy,
                 pen=None,
                 symbol=symbol,
                 symbolSize=11 if series.key == "pause_Full" else 6,
@@ -310,6 +328,7 @@ class Timeline(QWidget):
                 symbolPen=pg.mkPen(color, width=1) if symbol == "+" else None,
             )
             item.setZValue(10 if series.key == "pause_Full" else 5)
+            self._point_items[series.key] = (series, item)
         else:
             dashed = series.key in ("heap_max", "floor_trend")
             style = Qt.PenStyle.DashLine if dashed else Qt.PenStyle.SolidLine
@@ -457,12 +476,26 @@ class Timeline(QWidget):
             dx, dy = downsample_peak(sx, sy)
             item.setData(dx, dy, connect="finite")
 
+    def _refresh_points(self, low: float, high: float) -> None:
+        """Clip and bucket-thin visible scatter series so 100k+ pauses stay responsive."""
+        for key, (series, item) in self._point_items.items():
+            if key not in self._shown:
+                continue
+            sx, sy = visible_slice(series, low, high)
+            if series.panel == "pauses":
+                sy = np.maximum(sy, LOG_FLOOR_SECONDS)
+            dx, dy = thin_scatter_points(
+                sx, sy, keep_min=series.panel == "pauses" and self._log_pauses
+            )
+            item.setData(dx, dy)
+
     def _fit_heights(self) -> None:
         """Scale each panel to what is visible in it; linear panels always start at zero."""
         if self.data is None:
             return
         low, high = self.visible_range()
         self._refresh_lines(low, high)
+        self._refresh_points(low, high)
         share_top = self._draw_share(self.data, low, high)
         for panel, plot in self.plots.items():
             if panel == "share":
