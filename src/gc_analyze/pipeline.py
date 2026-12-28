@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, tzinfo
-from itertools import groupby
+from itertools import groupby, pairwise
 from pathlib import Path
 
 from .analysis import build_comprehensive_summary, resolve_max_heap
@@ -28,7 +28,14 @@ from .models import (
     SegmentInfo,
     SideRecord,
 )
-from .parsers import CMS_CONCURRENT_LABEL, detect_gc_type_and_create_parser, log_line_times
+from .parsers import (
+    CMS_CONCURRENT_LABEL,
+    UnifiedGCParser,
+    apply_pending_details_to_event,
+    apply_region_counts_to_event,
+    detect_gc_type_and_create_parser,
+    log_line_times,
+)
 from .reader import LineWindow, open_log, read_lines_at
 from .restarts import find_restarts, overlap_note
 from .scan import FileScan
@@ -107,13 +114,125 @@ def load_file(path: Path, jvm_start: datetime | None, label: str | None) -> Load
     )
     facts.candidate_lines = []  # only needed for coverage
     facts.tail.clear()
+    unapplied = {
+        index: dict(record.region_counts)
+        for index, record in enumerate(records)
+        if record.region_counts and record.region_size_kb is None
+    }
+    head_gc_ids = {
+        record.gc_id: index for index, record in enumerate(records[:4]) if record.gc_id is not None
+    }
     return LoadedFile(
         path=path,
         parser=parser,
         coverage=coverage,
         facts=facts,
         events=[normalize_event(record, jvm_start, source_file=str(path)) for record in records],
+        unapplied_regions=unapplied,
+        head_gc_ids=head_gc_ids,
     )
+
+
+def _carry_rotated_pending_details(files: list[LoadedFile]) -> None:
+    """Attach detail lines left at the end of a rotated unified file to the next file's pause."""
+    for earlier, later in pairwise(files):
+        if not (
+            isinstance(earlier.parser, UnifiedGCParser)
+            and earlier.parser.tail_pending
+            and earlier.events
+            and later.events
+        ):
+            continue
+        if earlier.events[-1].segment != later.events[0].segment:
+            continue
+        updated = list(later.events)
+        changed = False
+        for gc_id, updates in earlier.parser.tail_pending.items():
+            event_index = later.head_gc_ids.get(gc_id)
+            if event_index is None:
+                continue
+            counts = later.unapplied_regions.setdefault(event_index, {})
+            updated[event_index] = apply_pending_details_to_event(
+                updated[event_index], updates, counts
+            )
+            if not counts:
+                del later.unapplied_regions[event_index]
+            changed = True
+        if changed:
+            later.events = updated
+    for loaded in files:
+        if isinstance(loaded.parser, UnifiedGCParser):
+            loaded.parser.tail_pending.clear()
+        loaded.head_gc_ids.clear()
+
+
+def _apply_segment_region_sizes(
+    files: list[LoadedFile], configs: dict[int, JVMHeapConfig | None]
+) -> None:
+    """Propagate G1 Heap Region Size across rotated unified files in the same JVM run."""
+    if not any(loaded.unapplied_regions for loaded in files):
+        return
+    region_kb_by_segment: dict[int, int] = {}
+    for segment, config in configs.items():
+        if config and config.g1_heap_region_size_bytes:
+            region_kb_by_segment[segment] = config.g1_heap_region_size_bytes // 1024
+    for loaded in files:
+        if isinstance(loaded.parser, UnifiedGCParser) and loaded.parser.last_region_size_kb:
+            for event in loaded.events:
+                region_kb_by_segment.setdefault(event.segment, loaded.parser.last_region_size_kb)
+    for loaded in files:
+        if not loaded.unapplied_regions:
+            continue
+        updated = list(loaded.events)
+        applied = False
+        for index, counts in list(loaded.unapplied_regions.items()):
+            region_kb = region_kb_by_segment.get(updated[index].segment)
+            if region_kb:
+                updated[index] = apply_region_counts_to_event(updated[index], counts, region_kb)
+                del loaded.unapplied_regions[index]
+                applied = True
+        if applied:
+            loaded.events = updated
+
+
+def load_files(paths: list[Path], jvm_start: datetime | None = None) -> list[LoadedFile]:
+    """Read, validate, order and segment ``paths`` once (reusable across views)."""
+    multiple = len(paths) > 1
+    files = [load_file(p, jvm_start, p.name if multiple else None) for p in paths]
+    gc_types = {f.parser.gc_type_name for f in files if f.events}
+    if len(gc_types) > 1:
+        raise ValueError(f"Input files use different collectors: {', '.join(sorted(gc_types))}")
+    files = order_files(files)
+    all_events, segments = assign_segments(files)
+    if jvm_start is not None and len(segments) > 1:
+        # One supplied anchor can only place the first JVM. Keep genuine datestamps on later runs.
+        for loaded in files:
+            loaded.events = [
+                replace(
+                    event,
+                    timestamp=event.timestamp - jvm_start + UPTIME_EPOCH,
+                    wall_clock=False,
+                    tz_source=None,
+                )
+                if event.segment > 1
+                and event.timestamp_raw is None
+                and event.uptime_seconds is not None
+                else event
+                for event in loaded.events
+            ]
+        all_events = [event for loaded in files for event in loaded.events]
+        segments = describe_segments(all_events)
+    if all_events:
+        _carry_rotated_pending_details(files)
+        ranges_by_run = run_file_ranges(files, all_events)
+        configs = {
+            info.index: parse_jvm_heap_config(
+                run_config_lines(ranges_by_run.get(info.index, []))[0]
+            )
+            for info in segments
+        }
+        _apply_segment_region_sizes(files, configs)
+    return files
 
 
 def run_file_ranges(
@@ -303,51 +422,26 @@ def parse_time_option(value: str | None, option: str, default_tz: tzinfo | None)
     return parsed
 
 
-def run_analysis(
-    paths: list[Path],
+def analyze_loaded(
+    files: list[LoadedFile],
     *,
     thresholds: DiagnosticThresholds | None = None,
-    jvm_start: datetime | None = None,
     max_heap_bytes: int | None = None,
     segment: str = "latest",
     start: str | None = None,
     end: str | None = None,
 ) -> AnalysisResult:
-    """Parse ``paths`` and analyze the chosen JVM run and time window."""
+    """Analyze already-loaded and segmented ``files`` for a chosen JVM run and time window."""
     thresholds = thresholds or DiagnosticThresholds()
-    multiple = len(paths) > 1
-    files = [load_file(p, jvm_start, p.name if multiple else None) for p in paths]
     gc_types = {f.parser.gc_type_name for f in files if f.events}
-    if len(gc_types) > 1:
-        raise ValueError(f"Input files use different collectors: {', '.join(sorted(gc_types))}")
     gc_type = next(iter(gc_types)) if gc_types else files[0].parser.gc_type_name
-    files = order_files(files)
     coverage = merge_coverage([f.coverage for f in files])
 
-    all_events, segments = assign_segments(files)
+    all_events = [event for loaded in files for event in loaded.events]
     if not all_events:
         raise NoEventsError(coverage)
+    segments = describe_segments(all_events)
     events, segment_label = select_segment(all_events, segments, segment)
-
-    if jvm_start is not None and len(segments) > 1:
-        # One supplied anchor can only place the first JVM. Keep genuine datestamps on later runs.
-        for loaded in files:
-            loaded.events = [
-                replace(
-                    event,
-                    timestamp=event.timestamp - jvm_start + UPTIME_EPOCH,
-                    wall_clock=False,
-                    tz_source=None,
-                )
-                if event.segment > 1
-                and event.timestamp_raw is None
-                and event.uptime_seconds is not None
-                else event
-                for event in loaded.events
-            ]
-        all_events = [event for loaded in files for event in loaded.events]
-        segments = describe_segments(all_events)
-        events, segment_label = select_segment(all_events, segments, segment)
     ranges_by_run = run_file_ranges(files, all_events)
     events_by_run: dict[int, list[GCEvent]] = {}
     for event in all_events:
@@ -505,4 +599,26 @@ def run_analysis(
         file_coverages=file_coverages,
         side_records=side_records_of(selected_runs, start_dt, end_dt),
         restarts=restarts,
+    )
+
+
+def run_analysis(
+    paths: list[Path],
+    *,
+    thresholds: DiagnosticThresholds | None = None,
+    jvm_start: datetime | None = None,
+    max_heap_bytes: int | None = None,
+    segment: str = "latest",
+    start: str | None = None,
+    end: str | None = None,
+) -> AnalysisResult:
+    """Parse ``paths`` and analyze the chosen JVM run and time window."""
+    files = load_files(paths, jvm_start=jvm_start)
+    return analyze_loaded(
+        files,
+        thresholds=thresholds,
+        max_heap_bytes=max_heap_bytes,
+        segment=segment,
+        start=start,
+        end=end,
     )

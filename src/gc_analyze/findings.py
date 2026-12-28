@@ -10,6 +10,7 @@ code (``overall_status``): a problem that is reported is a problem that counts.
 
 from __future__ import annotations
 
+import heapq
 from collections import Counter
 from datetime import timedelta
 from itertools import pairwise
@@ -19,6 +20,7 @@ from typing import Literal
 from .advice import LARGE_HEAP_BYTES, Advice, advice_for, jdk_major
 from .analysis import (
     cleaned_floors,
+    comparable_floors,
     describe_floor_step,
     format_duration,
     format_mb_per_hour,
@@ -26,6 +28,7 @@ from .analysis import (
     format_size_kb,
     format_time,
     is_heap_pressure_full_gc,
+    longest_full_gc_streak,
     window_name,
 )
 from .models import (
@@ -276,6 +279,8 @@ def build_findings(
         window_end = worst.window_start + timedelta(seconds=300)
         by_kind: dict[str, float] = {}
         for event in events:
+            if worst.segment is not None and event.segment != worst.segment:
+                continue
             overlap = (
                 min(event.pause_end, window_end) - max(event.pause_start, worst.window_start)
             ).total_seconds()
@@ -327,19 +332,34 @@ def build_findings(
                 advice_for("old_gen_slack", major).text + max_heap,
                 advice_for("old_gen_slack", major).source,
             )
-        floors = cleaned_floors(trend)[-3:]
+        floors = comparable_floors(trend)[-3:]
+        is_full_gc_basis = bool(cleaned_floors(trend)) or summary.peak_post_full_old is not None
+        floor_label = (
+            "Last post-Full-GC heap floors: "
+            if is_full_gc_basis
+            else "Last comparable post-GC floors: "
+        )
         findings.append(
             Finding(
                 severity=_severity(taken),
-                title="Occupancy remains high after Full GC",
+                title=(
+                    "Occupancy remains high after Full GC"
+                    if is_full_gc_basis
+                    else "Occupancy remains high after comparable collections"
+                ),
                 evidence=[w.text for w in taken]
                 + [
-                    # cleaned floors are heap occupancy after a Full GC, as % of max heap
-                    "Last post-Full-GC heap floors: "
+                    floor_label
                     + ", ".join(
                         f"{_size(f.value_kb)}"
                         + (
-                            f" ({f.pct_of_capacity:.1f}% of max heap)"
+                            f" ({f.pct_of_capacity:.1f}% of "
+                            + (
+                                "old generation"
+                                if f.measurement.startswith("old-generation")
+                                else "max heap"
+                            )
+                            + ")"
                             if f.pct_of_capacity is not None
                             else ""
                         )
@@ -423,30 +443,42 @@ def build_findings(
             )
         )
 
-    # ---- a Full GC streak only while the JVM was starting
+    # ---- a Full GC streak only while the JVM was starting (or straddling start-up)
     startup_streak = summary.max_full_gc_streak
     if (
         startup_streak >= summary.thresholds.full_gc_streak_count
         and summary.max_full_gc_streak_after_warmup < summary.thresholds.full_gc_streak_count
     ):
         warmup_minutes = summary.thresholds.warmup_seconds / 60
+        all_heap_fulls = [e for e in events if is_heap_pressure_full_gc(e)]
         startup_fulls = [
             e
-            for e in events
-            if is_heap_pressure_full_gc(e)
-            and e.uptime_seconds is not None
-            and e.uptime_seconds < summary.thresholds.warmup_seconds
+            for e in all_heap_fulls
+            if e.uptime_seconds is not None and e.uptime_seconds < summary.thresholds.warmup_seconds
         ]
+        pure_startup = (
+            longest_full_gc_streak(startup_fulls, summary.thresholds)
+            >= summary.thresholds.full_gc_streak_count
+        )
+        shown_fulls = startup_fulls if pure_startup else all_heap_fulls
         findings.append(
             Finding(
                 severity="info",
-                title=f"{startup_streak} back-to-back heap-pressure Full GCs during JVM start-up",
-                when=f"{_when(startup_fulls[0])} to {_when(startup_fulls[-1])}"
-                if startup_fulls
-                else "",
+                title=(
+                    f"{startup_streak} back-to-back heap-pressure Full GCs during JVM start-up"
+                    if pure_startup
+                    else f"{startup_streak} back-to-back heap-pressure Full GCs straddling "
+                    "JVM start-up"
+                ),
+                when=f"{_when(shown_fulls[0])} to {_when(shown_fulls[-1])}" if shown_fulls else "",
                 evidence=[
-                    f"All within the first {warmup_minutes:.0f} min of uptime; none in a "
-                    "streak after it",
+                    (
+                        f"All within the first {warmup_minutes:.0f} min of uptime; none in a "
+                        "streak after it"
+                        if pure_startup
+                        else f"The streak began within the first {warmup_minutes:.0f} min of "
+                        "uptime and did not continue as a streak after start-up"
+                    ),
                     *(
                         [
                             "Heap freed by the heap-pressure Full GCs: "
@@ -521,7 +553,7 @@ def build_findings(
         )
 
     # ---- long pauses
-    top = sorted(events, key=lambda e: e.pause_time_seconds, reverse=True)[:10]
+    top = heapq.nlargest(10, events, key=lambda e: e.pause_time_seconds)
     longest_pause = top[0] if top else None
     taken = warnings.claim("p99_pause", "long_pause")
     has_full_gc_finding = any("Full GC" in f.title for f in findings)
@@ -1157,19 +1189,16 @@ def build_diagnosis(
             f"over {trend.span_hours:.1f} h (from {_size(floors[0].value_kb)} to "
             f"{_size(floors[-1].value_kb)})"
         )
-    if (
-        trend.measurement == "post-Full-GC heap occupancy"
-        and floors
-        and floors[-1].pct_of_capacity is not None
-    ):
-        of = (
-            "the old generation"
-            if trend.capacity_source == "old generation capacity"
-            else "the heap"
-        )
+    if floors and floors[-1].pct_of_capacity is not None:
+        of = "the old generation" if trend.metric == "old" else "the heap"
         latest = floors[-1].pct_of_capacity
         if latest > 80:
-            parts.append(f"post-Full-GC occupancy reached {latest:.1f}% of {of}")
+            label = (
+                "post-Full-GC occupancy"
+                if trend.measurement == "post-Full-GC heap occupancy"
+                else "post-GC occupancy"
+            )
+            parts.append(f"{label} reached {latest:.1f}% of {of}")
     if summary.ineffective_full_gc_count:
         limit = summary.thresholds.ineffective_full_gc_reclaim_percentage
         parts.append(

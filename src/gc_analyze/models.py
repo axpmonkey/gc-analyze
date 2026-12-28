@@ -333,9 +333,9 @@ class JVMHeapConfig(BaseModel):
     max_new_size_bytes: int | None = None  # -XX:MaxNewSize
     old_size_bytes: int | None = None  # -XX:OldSize
     max_ram_bytes: int | None = None  # -XX:MaxRAM
-    initial_ram_percentage: int | None = None  # -XX:InitialRAMPercentage
-    min_ram_percentage: int | None = None  # -XX:MinRAMPercentage
-    max_ram_percentage: int | None = None  # -XX:MaxRAMPercentage
+    initial_ram_percentage: float | None = None  # -XX:InitialRAMPercentage
+    min_ram_percentage: float | None = None  # -XX:MinRAMPercentage
+    max_ram_percentage: float | None = None  # -XX:MaxRAMPercentage
     max_ram_fraction: int | None = None  # -XX:MaxRAMFraction (legacy)
     soft_max_heap_size_bytes: int | None = None  # -XX:SoftMaxHeapSize (ZGC)
     min_heap_size_bytes: int | None = None  # JDK 17+ gc,init "Heap Min Capacity"
@@ -514,6 +514,7 @@ class PauseShareWindow(BaseModel):
     window_start: datetime
     wall_clock: bool = True
     uptime_seconds: float | None = None  # of window_start, when the log has uptime
+    segment: int | None = None
 
 
 class SideRecord(BaseModel):
@@ -937,7 +938,7 @@ class PauseChange(BaseModel):
     @property
     def is_worse(self) -> bool:
         """Pauses became longer."""
-        return all(m.after_seconds > m.before_seconds for m in self.measures)
+        return any(m.after_seconds > m.before_seconds for m in self.measures)
 
 
 class RunHeapPeak(BaseModel):

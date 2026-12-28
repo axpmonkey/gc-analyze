@@ -239,6 +239,13 @@ def analyze(
                     if not math.isfinite(value) or value <= 0:
                         raise ValueError("Pause and overhead limits must be finite and positive")
                     overrides[field.format(key)] = value / scale
+        for option_name, value in (
+            ("--min-rate-window", min_rate_window),
+            ("--heap-warning", heap_warning),
+            ("--heap-critical", heap_critical),
+        ):
+            if not math.isfinite(value):
+                raise ValueError(f"{option_name} must be finite")
         thresholds = policy.model_copy(
             update={
                 **overrides,
@@ -249,6 +256,11 @@ def analyze(
             }
         )
         for name, lower, upper in (
+            (
+                "Heap occupancy",
+                thresholds.heap_warning_percentage,
+                thresholds.heap_critical_percentage,
+            ),
             ("P99", thresholds.pause_warning_seconds, thresholds.pause_critical_seconds),
             (
                 "Single pause",

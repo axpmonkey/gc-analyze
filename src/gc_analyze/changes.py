@@ -47,11 +47,15 @@ def _separation(before: list[float], after: list[float]) -> float:
     return rising / (len(before) * len(after))
 
 
+def _block_values(name: Literal["typical", "slowest"], blocks: list[list[GCEvent]]) -> list[float]:
+    figure: Callable[[list[float]], float] = median if name == "typical" else max
+    return [figure([event.pause_time_seconds for event in block]) for block in blocks]
+
+
 def _measure(
     name: Literal["typical", "slowest"], blocks: list[list[GCEvent]]
 ) -> tuple[int, PauseChangeMeasure] | None:
-    figure: Callable[[list[float]], float] = median if name == "typical" else max
-    values = [figure([event.pause_time_seconds for event in block]) for block in blocks]
+    values = _block_values(name, blocks)
     index, p_value = find_change_point(values)
     before, after = values[:index], values[index:]
     if p_value >= SIGNIFICANCE or min(len(before), len(after)) < MIN_BLOCKS_PER_SIDE:
@@ -63,6 +67,36 @@ def _measure(
     if max(separation, 1 - separation) < MIN_SEPARATION:
         return None
     return index, PauseChangeMeasure(name=name, before_seconds=old, after_seconds=new)
+
+
+# Maximum block-index gap for combining "typical" and "slowest" into a single PauseChange
+MAX_COMBINED_INDEX_GAP = 2
+
+
+def _build_change(
+    kind: str,
+    pauses: list[GCEvent],
+    edges: list[int],
+    block_count: int,
+    index: int,
+    measures: list[PauseChangeMeasure],
+) -> PauseChange:
+    earlier, later = pauses[: edges[index]], pauses[edges[index] :]
+    first = later[0]
+    return PauseChange(
+        kind=kind,
+        began=first.timestamp,
+        wall_clock=first.wall_clock,
+        uptime_seconds=first.uptime_seconds,
+        pauses_before=len(earlier),
+        pauses_after=len(later),
+        pauses_per_block=len(pauses) // block_count,
+        hours_before=_hours(earlier[0], first),
+        hours_after=_hours(first, later[-1]),
+        measures=measures,
+        heap_before_gc_kb=(_median_heap(earlier), _median_heap(later)),
+        pauses_per_hour=(_per_hour(earlier), _per_hour(later)),
+    )
 
 
 def find_pause_changes(events: list[GCEvent], *, warmup_seconds: float) -> list[PauseChange]:
@@ -86,26 +120,32 @@ def find_pause_changes(events: list[GCEvent], *, warmup_seconds: float) -> list[
         found = [result for name in ("typical", "slowest") if (result := _measure(name, blocks))]
         if not found:
             continue
-        # The measure that moved most says where the change is
-        index, _ = max(found, key=lambda item: _ratio(item[1]))
-        earlier, later = pauses[: edges[index]], pauses[edges[index] :]
-        first = later[0]
-        changes.append(
-            PauseChange(
-                kind=kind,
-                began=first.timestamp,
-                wall_clock=first.wall_clock,
-                uptime_seconds=first.uptime_seconds,
-                pauses_before=len(earlier),
-                pauses_after=len(later),
-                pauses_per_block=len(pauses) // block_count,
-                hours_before=_hours(earlier[0], first),
-                hours_after=_hours(first, later[-1]),
-                measures=[measure for _, measure in found],
-                heap_before_gc_kb=(_median_heap(earlier), _median_heap(later)),
-                pauses_per_hour=(_per_hour(earlier), _per_hour(later)),
+        if len(found) == 2:
+            (idx_a, meas_a), (idx_b, meas_b) = found
+            same_direction = (meas_a.after_seconds > meas_a.before_seconds) == (
+                meas_b.after_seconds > meas_b.before_seconds
             )
-        )
+            if same_direction and abs(idx_a - idx_b) <= MAX_COMBINED_INDEX_GAP:
+                # Recompute both measures at the shared change point so before/after match began
+                index = idx_a if _ratio(meas_a) >= _ratio(meas_b) else idx_b
+                aligned = [
+                    PauseChangeMeasure(
+                        name=measure.name,
+                        before_seconds=median(values[:index]),
+                        after_seconds=median(values[index:]),
+                    )
+                    for _, measure in found
+                    for values in (_block_values(measure.name, blocks),)
+                ]
+                changes.append(_build_change(kind, pauses, edges, block_count, index, aligned))
+            else:
+                for index, measure in found:
+                    changes.append(
+                        _build_change(kind, pauses, edges, block_count, index, [measure])
+                    )
+        else:
+            index, measure = found[0]
+            changes.append(_build_change(kind, pauses, edges, block_count, index, [measure]))
     return changes
 
 

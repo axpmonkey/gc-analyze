@@ -13,6 +13,7 @@ BRIEF_SECTION_IDS: tuple[str, ...] = (
     "unparsed",
     "diagnosis",
     "story",
+    "actions",
     "summary",
     "findings",
     "timeline",
@@ -45,6 +46,7 @@ class BriefDetail:
     timeline_rows: int = BRIEF_TIMELINE_ROWS
     info_findings: bool = True  # False lists only critical and warning findings
     data_notes: bool = True
+    actions: bool = True
 
 
 # Tried in order until the brief fits: detail tables shrink first, then the findings lose
@@ -58,10 +60,12 @@ BRIEF_SHRINK_STEPS: tuple[BriefDetail, ...] = (
     BriefDetail(4, 3, False),
     BriefDetail(4, 3, False, data_notes=False),
     BriefDetail(3, 3, False, timeline_rows=2, data_notes=False),
+    BriefDetail(3, 3, False, timeline_rows=2, data_notes=False, actions=False),
     BriefDetail(0, 3, False),
     BriefDetail(0, 3, False, timeline_rows=3),
     BriefDetail(0, 3, False, timeline_rows=3, info_findings=False),
     BriefDetail(0, 3, False, timeline_rows=3, info_findings=False, data_notes=False),
+    BriefDetail(0, 3, False, timeline_rows=3, info_findings=False, data_notes=False, actions=False),
 )
 # Flags that matter when reading a GC problem; the rest of the config is left out of --brief
 BRIEF_CONFIG_LABELS: tuple[str, ...] = (
@@ -211,6 +215,7 @@ def render_brief_markdown(sections: list[Section], generated: datetime | None = 
             if i in by_id
             and not (i == "floors" and detail.floors == 0)
             and not (i == "notes" and not detail.data_notes)
+            and not (i == "actions" and not detail.actions)
         ]
         text = render_markdown(chosen, generated).replace(
             "# GC Analysis Report", "# GC Analysis (brief)", 1
@@ -218,7 +223,7 @@ def render_brief_markdown(sections: list[Section], generated: datetime | None = 
         if len(text.encode()) <= BRIEF_MAX_BYTES:
             return text
     for kept in (
-        {"header", "summary", "findings", "diagnosis", "story", "coverage", "segments"},
+        {"header", "summary", "findings", "diagnosis", "story", "actions", "coverage", "segments"},
         {"header", "summary", "findings"},
     ):
         text = render_markdown(

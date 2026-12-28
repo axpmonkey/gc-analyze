@@ -669,7 +669,11 @@ def build_floor_rows(summary: GCSummary) -> list[tuple[str, str]]:
         verdicts = {
             "growing": "growing: the trend is consistent and large enough to matter",
             "stable": "no material growth",
-            "unclear": "no consistent trend: the floors moved, but not steadily",
+            "unclear": (
+                "too few samples to confirm a trend"
+                if len(used) < 5
+                else "no consistent trend: the floors moved, but not steadily"
+            ),
         }
         rows.append(("Verdict", verdicts[trend.direction or "stable"]))
         if to_capacity := describe_time_to_capacity(trend):
@@ -957,11 +961,12 @@ def build_safepoint_rows(summary: GCSummary) -> list[tuple[str, str]]:
         ]
     )
     if stats.non_gc_count:
+        operation = f" ({stats.longest_non_gc_operation})" if stats.longest_non_gc_operation else ""
         rows.append(
             (
-                "Longest known non-GC safepoint",
+                "Longest non-GC safepoint",
                 f"{format_seconds(stats.longest_non_gc_seconds)} elapsed at "
-                f"{stats.longest_non_gc_when} ({stats.longest_non_gc_operation})",
+                f"{stats.longest_non_gc_when}{operation}",
             )
         )
     return rows
@@ -1247,7 +1252,11 @@ def describe_leak_risk(summary: GCSummary) -> str:
     if leak.verdict == "not_assessed":
         reason = summary.floor_trend.reason
         if summary.floor_trend.assessed:
-            reason = "the floors moved, but not steadily enough to call it a trend"
+            reason = (
+                "too few samples to confirm a trend"
+                if len(summary.floor_trend.trend_floors) < 5
+                else "the floors moved, but not steadily enough to call it a trend"
+            )
         return f"{text} ({reason})" if reason else text
     return text
 
@@ -1793,8 +1802,13 @@ def build_jvm_config_rows(config: JVMHeapConfig) -> list[tuple[str, str]]:
         rows.append(("Minimum Heap Size", config.format_size(config.min_heap_size_bytes)))
     if config.max_heap_size_bytes:
         rows.append(("Maximum Heap Size (-Xmx)", config.format_size(config.max_heap_size_bytes)))
-    if config.heap_dump_on_out_of_memory_error is True:
-        rows.append(("Heap Dump On OutOfMemoryError", "enabled"))
+    if config.heap_dump_on_out_of_memory_error is not None:
+        rows.append(
+            (
+                "Heap Dump On OutOfMemoryError",
+                "enabled" if config.heap_dump_on_out_of_memory_error else "disabled",
+            )
+        )
     if config.new_size_bytes:
         # -XX:NewSize alone is only the starting/minimum size; the young generation is fixed
         # (what -Xmn sets) only when MaxNewSize equals it.
@@ -1812,17 +1826,17 @@ def build_jvm_config_rows(config: JVMHeapConfig) -> list[tuple[str, str]]:
     if config.max_ram_bytes:
         rows.append(("Max RAM", config.format_size(config.max_ram_bytes)))
     if config.initial_ram_percentage is not None:
-        rows.append(("Initial RAM %", f"{config.initial_ram_percentage}%"))
+        rows.append(("Initial RAM %", f"{config.initial_ram_percentage:g}%"))
     if config.min_ram_percentage is not None:
-        rows.append(("Min RAM %", f"{config.min_ram_percentage}%"))
+        rows.append(("Min RAM %", f"{config.min_ram_percentage:g}%"))
     if config.max_ram_percentage is not None:
-        rows.append(("Max RAM %", f"{config.max_ram_percentage}%"))
+        rows.append(("Max RAM %", f"{config.max_ram_percentage:g}%"))
     if config.max_ram_fraction is not None:
         rows.append(("Max RAM Fraction", str(config.max_ram_fraction)))
     if config.soft_max_heap_size_bytes:
         rows.append(("Soft Max Heap Size", config.format_size(config.soft_max_heap_size_bytes)))
-    if config.always_pre_touch is True:
-        rows.append(("Always Pre Touch", "enabled"))
+    if config.always_pre_touch is not None:
+        rows.append(("Always Pre Touch", "enabled" if config.always_pre_touch else "disabled"))
     if config.thread_stack_size_kb is not None:
         rows.append(("Thread Stack Size", f"{config.thread_stack_size_kb}K"))
 
@@ -1865,10 +1879,17 @@ def build_jvm_config_rows(config: JVMHeapConfig) -> list[tuple[str, str]]:
         rows.append(("GC Time Ratio", str(config.gc_time_ratio)))
     if config.adaptive_size_policy_weight is not None:
         rows.append(("Adaptive Size Policy Weight", str(config.adaptive_size_policy_weight)))
-    if config.use_adaptive_size_policy is True:
-        rows.append(("Adaptive Size Policy", "enabled"))
-    if config.use_adaptive_size_policy_footprint_goal is True:
-        rows.append(("Adaptive Size Policy Footprint Goal", "enabled"))
+    if config.use_adaptive_size_policy is not None:
+        rows.append(
+            ("Adaptive Size Policy", "enabled" if config.use_adaptive_size_policy else "disabled")
+        )
+    if config.use_adaptive_size_policy_footprint_goal is not None:
+        rows.append(
+            (
+                "Adaptive Size Policy Footprint Goal",
+                "enabled" if config.use_adaptive_size_policy_footprint_goal else "disabled",
+            )
+        )
 
     # G1-Specific
     if config.g1_heap_region_size_bytes:
@@ -1915,8 +1936,13 @@ def build_jvm_config_rows(config: JVMHeapConfig) -> list[tuple[str, str]]:
                 f"{config.cms_initiating_occupancy_fraction}%",
             )
         )
-    if config.use_cms_initiating_occupancy_only is True:
-        rows.append(("Use CMS Initiating Occupancy Only", "enabled"))
+    if config.use_cms_initiating_occupancy_only is not None:
+        rows.append(
+            (
+                "Use CMS Initiating Occupancy Only",
+                "enabled" if config.use_cms_initiating_occupancy_only else "disabled",
+            )
+        )
     if config.cms_full_gcs_before_compaction is not None:
         rows.append(("CMS Full GCs Before Compaction", str(config.cms_full_gcs_before_compaction)))
     if config.cms_wait_duration is not None:

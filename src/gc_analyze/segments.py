@@ -29,6 +29,10 @@ class LoadedFile:
     coverage: CandidateCoverage
     facts: FileScan  # what the single reading pass kept (no log lines)
     events: list[GCEvent] = field(default_factory=list[GCEvent])
+    # Unified G1 rotated files parsed before Heap Region Size was seen: event index -> counts
+    unapplied_regions: dict[int, dict[str, int]] = field(default_factory=dict[int, dict[str, int]])
+    # Unified leading events' GC ids (for joining a pause split across a rotation boundary)
+    head_gc_ids: dict[int, int] = field(default_factory=dict[int, int])
 
     @property
     def total_lines(self) -> int:

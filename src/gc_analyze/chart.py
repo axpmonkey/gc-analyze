@@ -8,6 +8,7 @@ heap and its longest pause of each kind, so peaks are never averaged away.
 from __future__ import annotations
 
 import math
+from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -73,16 +74,39 @@ def _by_run(events: list[GCEvent]) -> dict[int, list[GCEvent]]:
     return runs
 
 
-def _time_ticks(start: float, end: float, offset: float, *, dated: bool) -> list[tuple[float, str]]:
+def _offset_at(
+    moment: float,
+    offset_times: list[float],
+    offset_values: list[float],
+    default: float,
+) -> float:
+    if not offset_times:
+        return default
+    index = bisect_right(offset_times, moment) - 1
+    return offset_values[max(0, index)]
+
+
+def _time_ticks(
+    start: float,
+    end: float,
+    offset: float,
+    *,
+    dated: bool,
+    offset_times: list[float] | None = None,
+    offset_values: list[float] | None = None,
+) -> list[tuple[float, str]]:
     wanted = (end - start) / MAX_TIME_TICKS
     step = next((s for s in TIME_STEPS_SECONDS if s >= wanted), TIME_STEPS_SECONDS[-1])
     first = math.ceil((start + offset) / step) * step
     ticks: list[tuple[float, str]] = []
+    times = offset_times or []
+    values = offset_values or []
     for number in range(MAX_TIME_TICKS + 2):
-        local = first + number * step
-        if local - offset > end:
+        utc_moment = first + number * step - offset
+        if utc_moment > end:
             break
-        ticks.append((local - offset, _tick_text(local, step, dated=dated)))
+        local_offset = _offset_at(utc_moment, times, values, offset) if dated else 0.0
+        ticks.append((utc_moment, _tick_text(utc_moment + local_offset, step, dated=dated)))
     return ticks
 
 
@@ -204,14 +228,18 @@ def _events_across(events: list[GCEvent], restarts: list[JVMRestart], span: Poin
             or not {restart.previous_run, restart.run} <= runs
         ):
             continue
-        left, right = (
+        raw_left, raw_right = (
             scale.x(moment.timestamp()) for moment in (restart.last_seen_at, restart.started_at)
         )
+        if raw_right <= LEFT or raw_left >= RIGHT:
+            continue
+        left, right = max(LEFT, min(RIGHT, raw_left)), max(LEFT, min(RIGHT, raw_right))
         for top, bottom in ((HEAP_TOP, HEAP_BOTTOM), (PAUSE_TOP, PAUSE_BOTTOM)):
             parts.append(
                 f'<path class="gap" d="M{left:.1f} {top}H{right:.1f}V{bottom}H{left:.1f}z"/>'
-                f'<path class="restart" d="M{right:.1f} {top}V{bottom}"/>'
             )
+            if LEFT <= raw_right <= RIGHT:
+                parts.append(f'<path class="restart" d="M{raw_right:.1f} {top}V{bottom}"/>')
     columns = {
         int(scale.x(event.pause_start.timestamp())): scale.x(event.pause_start.timestamp())
         for event in events
@@ -241,16 +269,31 @@ def timeline_svg(
     """Heap and pauses over time. Colors come from the page's style sheet, by class."""
     ordered = sorted(events, key=lambda event: event.pause_start)
     start = ordered[0].pause_start.timestamp()
-    end = max(*(event.pause_end.timestamp() for event in ordered), start + 1.0)
+    end = max(max((event.pause_end.timestamp() for event in ordered), default=start), start + 1.0)
     span = (start, end)
     dated = all(event.wall_clock for event in ordered)
     offset_delta = ordered[0].timestamp.utcoffset() if dated else None
     offset = (offset_delta or timedelta()).total_seconds()
+    offset_times: list[float] = []
+    offset_values: list[float] = []
+    if dated:
+        for event in ordered:
+            event_offset = (event.timestamp.utcoffset() or timedelta()).total_seconds()
+            if not offset_values or event_offset != offset_values[-1]:
+                offset_times.append(event.pause_start.timestamp())
+                offset_values.append(event_offset)
     parts = _events_across(ordered, restarts, span)
     parts += _heap_panel(_by_run(ordered), max_heap_by_run, span)
     parts += _pause_panel(ordered, span)
     scale = Scale(start, end, 1.0, 0.0, 1.0)
-    for moment, text in _time_ticks(start, end, offset, dated=dated):
+    for moment, text in _time_ticks(
+        start,
+        end,
+        offset,
+        dated=dated,
+        offset_times=offset_times if len(offset_values) > 1 else None,
+        offset_values=offset_values if len(offset_values) > 1 else None,
+    ):
         x = scale.x(moment)
         parts.append(f'<path class="tick" d="M{x:.1f} {PAUSE_BOTTOM}v5"/>')
         parts.append(

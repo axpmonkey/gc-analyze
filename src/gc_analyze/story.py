@@ -61,7 +61,7 @@ def _mostly_full_gcs(worst: PauseShareWindow, events: list[GCEvent]) -> bool:
             (min(e.pause_end, end) - max(e.pause_start, worst.window_start)).total_seconds(),
         )
         for e in events
-        if is_heap_pressure_full_gc(e)
+        if is_heap_pressure_full_gc(e) and (worst.segment is None or e.segment == worst.segment)
     )
     return seconds >= worst.paused_seconds / 2
 

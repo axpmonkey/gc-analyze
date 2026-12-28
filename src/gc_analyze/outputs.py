@@ -99,12 +99,15 @@ class AnalysisReport:
     def document(self) -> ReportDocument:
         """The report as data."""
         result = self.result
+        status = overall_status(self.findings)
+        if status == "ok" and result.coverage.unparsed_percentage > UNPARSED_WARNING_THRESHOLD_PCT:
+            status = "warning"
         return ReportDocument(
             inputs=[str(loaded.path) for loaded in result.files],
             gc_type=result.gc_type,
             segment_label=result.segment_label,
             window_label=result.window_label,
-            status=overall_status(self.findings),
+            status=status,
             exit_code=self.exit_code,
             diagnosis=build_diagnosis(result.summary, self.findings, result.coverage),
             story=build_story(result.summary, self.findings, result.events),

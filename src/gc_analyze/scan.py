@@ -12,9 +12,9 @@ from collections import deque
 from dataclasses import dataclass, field
 
 from .coverage import TRUNCATION_TAIL_LINES, is_gc_candidate_line
-from .jvm_runs import HeaderScanner, uptime_went_back
+from .jvm_runs import HeaderScanner, pid_changed, uptime_went_back
 from .models import SideRecord
-from .parsers import log_line_times, side_record_for
+from .parsers import log_line_times, parse_unified_prefix, side_record_for
 
 # "GC(3) Using 8 workers of 8 for evacuation" is written for every collection; only the first
 # after each run boundary (or a change of value) is kept for the JVM configuration.
@@ -71,6 +71,8 @@ class FileScan:
     _last_stamp: TimedLine | None = None
     _last_uptime_line: UptimeLine | None = None
     _last_uptime: float | None = None
+    _last_pid: int | None = None
+    _need_candidate_mark: bool = True
     _waiting_stamp: list[TimeMark] = field(default_factory=list[TimeMark])
     _waiting_uptime: list[TimeMark] = field(default_factory=list[TimeMark])
     _workers_kept: str | None = None  # value of the last kept workers line
@@ -94,12 +96,24 @@ class FileScan:
             self.candidate_lines.append(index)
 
         stamp, uptime = log_line_times(line)
+        if line.startswith("[") and (prefix := parse_unified_prefix(line.rstrip("\r\n"))):
+            if pid_changed(self._last_pid, prefix.pid):
+                boundary = True
+            if prefix.pid is not None:
+                self._last_pid = prefix.pid
         if uptime_went_back(self._last_uptime, uptime):
             boundary = True
         if uptime is not None:
             self._last_uptime = uptime
         self._keep_config(line, boundary)
-        if boundary or candidate:
+        if boundary:
+            self._need_candidate_mark = True
+            mark = TimeMark(self._last_stamp, self._last_uptime_line)
+            self.time_marks[index] = mark
+            self._waiting_stamp.append(mark)
+            self._waiting_uptime.append(mark)
+        elif candidate and self._need_candidate_mark:
+            self._need_candidate_mark = False
             mark = TimeMark(self._last_stamp, self._last_uptime_line)
             self.time_marks[index] = mark
             self._waiting_stamp.append(mark)

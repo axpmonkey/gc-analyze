@@ -16,13 +16,14 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable, Iterator
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Literal, Protocol
 
-from .events import parse_log_timestamp, parse_size_to_kb
+from .events import OLD_AFTER_ABOVE_CAPACITY, parse_log_timestamp, parse_size_to_kb
 from .jvm_runs import RestartDetector
-from .models import GCKind, PauseRecord, SideRecord
-from .reader import LineSource, LineWindow, as_window
+from .models import GCEvent, GCKind, PauseRecord, SideRecord
+from .reader import WINDOW_LINES, LineSource, LineWindow, as_window
 
 type LegacyRecordKind = Literal["Young", "Full"]
 
@@ -300,7 +301,7 @@ _GC_TEXT_RESUMES: re.Pattern[str] = re.compile(
     rf"|{_RECORD_OPENER}|{LEGACY_DATE}:\s|(?<![\d.,])\d+[.,]\d+:\s+\["
 )
 _INSERTION_STARTS_AFTER = frozenset(" )],")
-MAX_INSERTION_CANDIDATES = 4000
+MAX_INSERTION_CANDIDATES = 500
 
 
 def legacy_record_without_inserted_text(text: str, parses: Callable[[str], bool]) -> str | None:
@@ -312,6 +313,8 @@ def legacy_record_without_inserted_text(text: str, parses: Callable[[str], bool]
     removal that leaves a complete record is the insertion (a larger one would drop GC
     text). Used only for records that fail to parse as written.
     """
+    if "secs]" not in text:
+        return None
     resumes = [match.start() for match in _GC_TEXT_RESUMES.finditer(text)]
     cuts = sorted(
         (end - start, start, end)
@@ -591,7 +594,7 @@ class G1LegacyGCParser:
     DETAIL_RE: re.Pattern[str] = re.compile(
         rf"\[Eden:\s+(?P<eb>{SIZE})\((?P<et>{SIZE})\)->(?P<ea>{SIZE})\({SIZE}\)\s+"
         rf"Survivors:\s+(?P<sb>{SIZE})->(?P<sa>{SIZE})\s+"
-        rf"Heap:\s+(?P<hb>{SIZE})\((?P<ht>{SIZE})\)->(?P<ha>{SIZE})\({SIZE}\)\]"
+        rf"Heap:\s+(?P<hb>{SIZE})\({SIZE}\)->(?P<ha>{SIZE})\((?P<ht>{SIZE})\)\]"
         r"(?:,\s*\[Metaspace:\s+(?P<mb>\d+)K->(?P<ma>\d+)K\((?P<mt>\d+)K\)\])?"
     )
 
@@ -605,6 +608,7 @@ class G1LegacyGCParser:
         for index, line in enumerate(window):
             offset = legacy_record_offset(line.rstrip("\r\n")) if index > record_end else None
             if offset is not None:
+                pending = None  # never attach a new record's details to an earlier pause
                 end, text = read_legacy_record(window, index, offset)
                 record_end = end
                 event = self._parse_record(text)
@@ -621,7 +625,8 @@ class G1LegacyGCParser:
                 if event is not None:
                     _apply_legacy_details(event, window, index, end)
                     events.append(event)
-                    pending = event
+                    if event.gc_kind in ("Young", "Mixed", "Full"):
+                        pending = event
                 continue
             if pending is not None and "[Eden:" in line and (detail := self.DETAIL_RE.search(line)):
                 self._apply_detail(pending, detail)
@@ -850,7 +855,13 @@ G1_YOUNG_PHASE_TAGS: frozenset[str] = frozenset(
     {"Normal", "Concurrent Start", "Prepare Mixed", "Mixed", "Initial Mark"}
 )
 UNIFIED_REGION_SIZE_RE: re.Pattern[str] = re.compile(
-    r"Heap [Rr]egion [Ss]ize:\s+(?P<size>\d+)(?P<unit>[KMG])"
+    r"Heap [Rr]egion [Ss]ize:\s+(?P<size>\d+)\s*(?P<unit>[KMG])"
+)
+# A new phase sharing an existing GC(n) id (e.g. CMS Concurrent Mark / Sweep or G1 Pause
+# Cleanup after Remark) detaches the prior finished pause so later gc,cpu / gc,heap lines
+# cannot overwrite it.
+_UNIFIED_PHASE_START_RE: re.Pattern[str] = re.compile(
+    r"^GC\((?P<gc_id>\d+)\)\s+(?:Concurrent\b|Pause\b)"
 )
 UNIFIED_REGION_COUNTS_RE: re.Pattern[str] = re.compile(
     r"^GC\((?P<gc_id>\d+)\)\s+(?P<region>Eden|Survivor|Old|Archive|Humongous) regions:\s+"
@@ -886,6 +897,9 @@ class UnifiedGCParser:
 
     def __init__(self, gc_type_name: str = "G1 GC") -> None:
         self.gc_type_name = gc_type_name
+        self.last_region_size_kb: int | None = None
+        # Detail lines left at the end of a rotated file whose Pause line starts the next file
+        self.tail_pending: dict[int, list[DetailUpdate]] = {}
 
     def parse(self, log_lines: LineSource) -> list[PauseRecord]:
         """Parse unified pause lines and attach per-GC detail lines."""
@@ -930,6 +944,10 @@ class UnifiedGCParser:
                 by_id[gc_id] = event
                 continue
 
+            if phase_match := _UNIFIED_PHASE_START_RE.match(message):
+                by_id.pop(int(phase_match.group("gc_id")), None)
+                continue
+
             detail = unified_detail(message, region_size_kb)
             if detail is None:
                 continue
@@ -939,6 +957,8 @@ class UnifiedGCParser:
             elif may_precede_pause:
                 pending.setdefault(gc_id, []).append(apply)
 
+        self.last_region_size_kb = region_size_kb
+        self.tail_pending = dict(pending)
         for event in events:
             apply_region_counts(event)
         return events
@@ -1048,7 +1068,8 @@ def unified_detail(
         cpu = to_float(m.group("user")), to_float(m.group("sys")), to_float(m.group("real"))
 
         def apply_cpu(event: PauseRecord) -> None:
-            event.cpu_user, event.cpu_sys, event.cpu_real = cpu
+            if event.cpu_real is None:
+                event.cpu_user, event.cpu_sys, event.cpu_real = cpu
 
         return int(m.group("gc_id")), apply_cpu, False
     return None
@@ -1089,6 +1110,111 @@ def apply_region_counts(event: PauseRecord) -> None:
     if old_after is not None and event.heap_total:
         # G1 has no fixed old-gen size; the committed heap is the capacity old can grow into
         event.old_total = event.heap_total
+
+
+def apply_pending_details_to_event(
+    event: GCEvent,
+    updates: list[DetailUpdate],
+    region_counts_out: dict[str, int],
+) -> GCEvent:
+    """Apply detail lines carried from the end of an earlier rotated file onto ``event``."""
+    scratch = PauseRecord(
+        gc_kind=event.gc_kind,
+        pause=event.pause_time_seconds,
+        heap_total=event.heap_total_kb if event.has_heap_data else None,
+    )
+    for apply in updates:
+        apply(scratch)
+    if scratch.region_counts:
+        region_counts_out.update(scratch.region_counts)
+    return replace(
+        event,
+        young_before_kb=scratch.young_before
+        if scratch.young_before is not None
+        else event.young_before_kb,
+        young_after_kb=scratch.young_after
+        if scratch.young_after is not None
+        else event.young_after_kb,
+        young_total_kb=scratch.young_total
+        if scratch.young_total is not None
+        else event.young_total_kb,
+        eden_before_kb=scratch.eden_before
+        if scratch.eden_before is not None
+        else event.eden_before_kb,
+        eden_after_kb=scratch.eden_after if scratch.eden_after is not None else event.eden_after_kb,
+        survivor_before_kb=scratch.survivor_before
+        if scratch.survivor_before is not None
+        else event.survivor_before_kb,
+        survivor_after_kb=scratch.survivor_after
+        if scratch.survivor_after is not None
+        else event.survivor_after_kb,
+        old_before_kb=scratch.old_before if scratch.old_before is not None else event.old_before_kb,
+        old_after_kb=scratch.old_after if scratch.old_after is not None else event.old_after_kb,
+        old_total_kb=scratch.old_total if scratch.old_total is not None else event.old_total_kb,
+        metaspace_before_kb=scratch.metaspace_before
+        if scratch.metaspace_before is not None
+        else event.metaspace_before_kb,
+        metaspace_after_kb=scratch.metaspace_after
+        if scratch.metaspace_after is not None
+        else event.metaspace_after_kb,
+        to_space_exhausted=event.to_space_exhausted or scratch.to_space_exhausted,
+        evacuation_failed=event.evacuation_failed or scratch.evacuation_failed,
+    )
+
+
+def apply_region_counts_to_event(
+    event: GCEvent, region_counts: dict[str, int], region_size_kb: int
+) -> GCEvent:
+    """Backfill G1 region-derived sizes on a normalized event (for rotated unified files)."""
+    scratch = PauseRecord(
+        gc_kind=event.gc_kind,
+        pause=event.pause_time_seconds,
+        heap_total=event.heap_total_kb if event.has_heap_data else None,
+        region_counts=region_counts,
+        region_size_kb=region_size_kb,
+    )
+    apply_region_counts(scratch)
+    old_total, old_after = scratch.old_total, scratch.old_after
+    old_used_pct = event.old_used_percentage
+    inconsistencies = list(event.data_inconsistencies)
+    if old_total and old_total > 0 and old_after is not None:
+        if old_after > old_total:
+            if OLD_AFTER_ABOVE_CAPACITY not in inconsistencies:
+                inconsistencies.append(OLD_AFTER_ABOVE_CAPACITY)
+            old_used_pct = None
+        else:
+            old_used_pct = old_after / old_total * 100
+    return replace(
+        event,
+        eden_before_kb=scratch.eden_before
+        if scratch.eden_before is not None
+        else event.eden_before_kb,
+        eden_after_kb=scratch.eden_after if scratch.eden_after is not None else event.eden_after_kb,
+        survivor_before_kb=scratch.survivor_before
+        if scratch.survivor_before is not None
+        else event.survivor_before_kb,
+        survivor_after_kb=scratch.survivor_after
+        if scratch.survivor_after is not None
+        else event.survivor_after_kb,
+        young_before_kb=scratch.young_before
+        if scratch.young_before is not None
+        else event.young_before_kb,
+        young_after_kb=scratch.young_after
+        if scratch.young_after is not None
+        else event.young_after_kb,
+        old_before_kb=scratch.old_before if scratch.old_before is not None else event.old_before_kb,
+        old_after_kb=old_after if old_after is not None else event.old_after_kb,
+        old_total_kb=old_total if old_total is not None else event.old_total_kb,
+        old_used_percentage=old_used_pct,
+        humongous_before_kb=scratch.humongous_before
+        if scratch.humongous_before is not None
+        else event.humongous_before_kb,
+        humongous_after_kb=scratch.humongous_after
+        if scratch.humongous_after is not None
+        else event.humongous_after_kb,
+        promoted_kb=scratch.promoted if scratch.promoted is not None else event.promoted_kb,
+        data_inconsistencies=tuple(inconsistencies),
+    )
 
 
 # ============================================================
@@ -1304,12 +1430,12 @@ def _legacy_parser(name: str) -> GCParser:
 
 
 DETECTION_SAMPLE_LINES = 400
+# Extended lookahead for application-interleaved logs (e.g. catalina.out) with long startup
+# banners, kept below reader.WINDOW_LINES so line 0 stays in the shared LineWindow.
+DETECTION_EXTENDED_LINES = WINDOW_LINES - 64
 
 
-def detect_gc_type_and_create_parser(log_lines: LineSource) -> GCParser:
-    """Detect log format family (unified vs. legacy), then the collector, from its first
-    ``DETECTION_SAMPLE_LINES`` lines (a shared window keeps them for the parser)."""
-    sample_lines = as_window(log_lines).range(0, DETECTION_SAMPLE_LINES)
+def _detect_from_sample(sample_lines: list[str]) -> GCParser | None:
     if any(is_unified_line(line) for line in sample_lines):
         return _detect_unified_parser(sample_lines)
 
@@ -1333,6 +1459,20 @@ def detect_gc_type_and_create_parser(log_lines: LineSource) -> GCParser:
     if any(LEGACY_HEAP_ONLY_RE.match(_legacy_stamp(line)[2]) for line in sample_lines):
         # -XX:+PrintGC only: collector unknown, heap transitions still parse
         return GenerationalGCParser("Unknown collector (-XX:+PrintGC only)")
+    return None
+
+
+def detect_gc_type_and_create_parser(log_lines: LineSource) -> GCParser:
+    """Detect log format family (unified vs. legacy), then the collector, from its leading
+    lines (a shared window keeps them for the parser)."""
+    window = as_window(log_lines)
+    sample_lines = window.range(0, DETECTION_SAMPLE_LINES)
+    if (parser := _detect_from_sample(sample_lines)) is not None:
+        return parser
+    if len(sample_lines) == DETECTION_SAMPLE_LINES:
+        extended = sample_lines + window.range(DETECTION_SAMPLE_LINES, DETECTION_EXTENDED_LINES)
+        if (parser := _detect_from_sample(extended)) is not None:
+            return parser
     raise ValueError(f"Unsupported or unrecognized GC log format. {SUPPORTED_FORMATS_TEXT}")
 
 

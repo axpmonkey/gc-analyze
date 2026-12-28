@@ -90,6 +90,7 @@ HEAP_FULL_GC_CAUSES = frozenset(
         "G1 Compaction Pause",
         "G1 Humongous Allocation",
         "G1 Evacuation Pause",
+        "G1 Preventive Collection",
         "Promotion Failed",
     }
 )
@@ -120,7 +121,16 @@ def classify_full_gc_cause(cause: str | None) -> FullGCCategory:
 
 def is_heap_pressure_full_gc(event: GCEvent) -> bool:
     """Full GC caused by the Java heap (not System.gc() and not metaspace)."""
-    return event.gc_kind == "Full" and classify_full_gc_cause(event.cause) == "heap"
+    if event.gc_kind != "Full":
+        return False
+    if classify_full_gc_cause(event.cause) == "heap":
+        return True
+    return (
+        event.concurrent_mode_failure
+        or event.promotion_failed
+        or event.evacuation_failed
+        or event.to_space_exhausted
+    )
 
 
 # ============================================================
@@ -492,13 +502,25 @@ def _retention_pattern(
             correlation = sum(a * b for a, b in pairwise(centered)) / variance
             trend.residual_correlation = correlation
             if abs(correlation) > 1.96 / math.sqrt(len(ys)):
-                trend.forecast_limit = "correlated trend residuals"
+                if not trend.forecast_limit:
+                    trend.forecast_limit = "correlated trend residuals"
                 trend.p_value = None
                 trend.slope_low_mb_per_hour = trend.slope_high_mb_per_hour = None
-                # Keep a descriptive direction only when successive blocks agree.
+                # Keep a descriptive direction when block medians move materially in the
+                # slope's direction without major reversal (allows diurnal flat stretches).
                 blocks = [median(ys[i * len(ys) // 5 : (i + 1) * len(ys) // 5]) for i in range(5)]
-                if trend.pattern in ("growing", "accelerating", "declining") and not all(
-                    (after - before) * slope > 0 for before, after in pairwise(blocks)
+                sign = 1.0 if slope > 0 else -1.0
+                net = (blocks[-1] - blocks[0]) * sign
+                steps = [(after - before) * sign for before, after in pairwise(blocks)]
+                max_reversal = max((-step for step in steps), default=0.0)
+                consistent_blocks = (
+                    net >= minimum
+                    and sum(step > 0 for step in steps) >= 2
+                    and max_reversal <= 0.15 * net
+                )
+                if (
+                    trend.pattern in ("growing", "accelerating", "declining")
+                    and not consistent_blocks
                 ):
                     trend.pattern = "unclear"
     if trend.pattern in ("growing", "accelerating"):
@@ -711,7 +733,9 @@ def compute_floor_trend(
         full_gcs = groups[measurement]
         forecasts = {"max heap": _hours_until_full(xs, ys, capacity / 1024)}
         old_after = {event.timestamp: event.old_after_kb for event in full_gcs}
-        old_kb = [value for floor in sample if (value := old_after.get(floor.timestamp))]
+        old_kb = [
+            value for floor in sample if (value := old_after.get(floor.timestamp)) is not None
+        ]
         old_limit = None if is_g1 else _old_generation_limit_kb(full_gcs, capacity, initial_heap_kb)
         if old_limit and len(old_kb) == len(sample):
             forecasts["old generation"] = _hours_until_full(
@@ -838,15 +862,23 @@ def compute_live_set_bound(
 
 
 def cleaned_floors(trend: FloorTrend) -> list[FloorPoint]:
-    """Floors that show what the application holds: measured, with a known capacity.
-
-    Start-up floors are left out when later ones exist: a full heap during start-up is a
-    transient, not the state the application runs in.
-    """
+    """Post-Full-GC floors with a known capacity (start-up left out when later ones exist)."""
     usable = [
         f
         for f in trend.floors
         if f.pct_of_capacity is not None and f.measurement == "post-Full-GC heap occupancy"
+    ]
+    return [f for f in usable if not f.warmup] or usable
+
+
+def comparable_floors(trend: FloorTrend) -> list[FloorPoint]:
+    """Post-Full-GC floors when present, else completed Mixed/CMS floors with known capacity."""
+    if full_floors := cleaned_floors(trend):
+        return full_floors
+    usable = [
+        f
+        for f in trend.floors
+        if f.complete and f.measurement == trend.measurement and f.pct_of_capacity is not None
     ]
     return [f for f in usable if not f.warmup] or usable
 
@@ -980,11 +1012,7 @@ def assess_leak(summary: GCSummary, thresholds: DiagnosticThresholds) -> LeakVer
         if latest is not None:
             evidence.append(f"Latest floor at {latest:.1f}% of capacity")
         return LeakVerdict(verdict="step_change", basis="floors", evidence=evidence)
-    if (
-        trend.measurement == "post-Full-GC heap occupancy"
-        and latest is not None
-        and latest > thresholds.heap_warning_percentage
-    ):
+    if latest is not None and latest > thresholds.heap_warning_percentage:
         evidence.append(f"Latest floor at {latest:.1f}% of capacity")
         evidence.append(
             f"{first_last}: {describe_trend_numbers(trend)}"
@@ -993,10 +1021,16 @@ def assess_leak(summary: GCSummary, thresholds: DiagnosticThresholds) -> LeakVer
         )
         return LeakVerdict(verdict="full", basis="floors", evidence=evidence)
     if trend.assessed:
-        label = "no consistent trend" if trend.direction == "unclear" else "no material growth"
-        evidence.append(f"{first_last}; {label}: {describe_trend_numbers(trend)}")
+        if trend.pattern == "plateau":
+            evidence.append(f"Overall slope before leveling off: {describe_trend_numbers(trend)}")
+            return LeakVerdict(verdict="none", basis="floors", evidence=evidence)
         if trend.direction == "unclear":
+            label = (
+                "too few samples to confirm a trend" if len(floors) < 5 else "no consistent trend"
+            )
+            evidence.append(f"{first_last}; {label}: {describe_trend_numbers(trend)}")
             return LeakVerdict(verdict="not_assessed", basis="floors", evidence=evidence)
+        evidence.append(f"{first_last}; no material growth: {describe_trend_numbers(trend)}")
         return LeakVerdict(verdict="none", basis="floors", evidence=evidence)
     if bound.assessed and bound.direction == "flat":
         return LeakVerdict(
@@ -1105,6 +1139,7 @@ def calculate_g1_metrics(
     allocation_rate_mb_sec: float | None,
     mmu_violations: int,
     thresholds: DiagnosticThresholds,
+    max_heap_by_segment: dict[int, int | None] | None = None,
 ) -> G1Metrics:
     """G1 mixed collections, marking cycles, humongous objects and evacuation failures.
 
@@ -1119,11 +1154,15 @@ def calculate_g1_metrics(
     to_space = [e for e in events if e.to_space_exhausted]
     remarks = sum(1 for e in events if e.gc_kind == "Remark")
     starts = [e for e in events if e.concurrent_start]
-    capacity = heap.max_heap_kb
+    capacities = max_heap_by_segment or {}
+
+    def capacity_for(event: GCEvent) -> int | None:
+        return heap.max_heap_kb or capacities.get(event.segment)
+
     start_pcts = [
-        e.old_after_kb / capacity * 100
+        e.old_after_kb / cap * 100
         for e in starts
-        if e.old_after_kb is not None and capacity and not _in_warmup(e, thresholds)
+        if e.old_after_kb is not None and (cap := capacity_for(e)) and not _in_warmup(e, thresholds)
     ]
     with_humongous = [e for e in events if e.humongous_before_kb is not None]
     peak_humongous = (
@@ -1131,13 +1170,19 @@ def calculate_g1_metrics(
         if with_humongous
         else None
     )
-    peak_pct = peak_humongous / capacity * 100 if peak_humongous is not None and capacity else None
+    hum_peak_pcts = [
+        max(e.humongous_before_kb or 0, e.humongous_after_kb or 0) / cap * 100
+        for e in with_humongous
+        if (cap := capacity_for(e))
+    ]
+    peak_pct = max(hum_peak_pcts) if hum_peak_pcts else None
     typical_humongous = (
         int(median(e.humongous_before_kb or 0 for e in with_humongous)) if with_humongous else None
     )
-    typical_pct = (
-        typical_humongous / capacity * 100 if typical_humongous is not None and capacity else None
-    )
+    hum_before_pcts = [
+        (e.humongous_before_kb or 0) / cap * 100 for e in with_humongous if (cap := capacity_for(e))
+    ]
+    typical_pct = median(hum_before_pcts) if hum_before_pcts else None
     humongous_rate: float | None = None
     humongous_share: float | None = None
     if len(with_humongous) >= 2 and running_seconds > 0:
@@ -1540,12 +1585,22 @@ GC_SAFEPOINT_OPERATIONS = frozenset(
         "G1PauseRemark",
         "G1PauseCleanup",
         "G1TryInitiateConcMark",
+        "G1Concurrent",
+        "CGC_Operation",
+        "CollectForMetadataAllocation",
         "ParallelGCFailedAllocation",
         "ParallelGCSystemGC",
         "GenCollectForAllocation",
         "GenCollectFull",
         "CMS_Initial_Mark",
         "CMS_Final_Remark",
+        "ZMarkStart",
+        "ZMarkEnd",
+        "ZRelocateStart",
+        "ShenandoahInitMark",
+        "ShenandoahFinalMarkStartEvac",
+        "ShenandoahInitUpdateRefs",
+        "ShenandoahFinalUpdateRefs",
     }
 )
 NON_GC_SAFEPOINT_OPERATIONS = frozenset(
@@ -1554,11 +1609,29 @@ NON_GC_SAFEPOINT_OPERATIONS = frozenset(
         "FindDeadlocks",
         "GetAllStackTraces",
         "GetThreadListStackTraces",
+        "GetStackTrace",
+        "GetMultipleStackTraces",
+        "PrintThreads",
+        "PrintJNI",
         "Deoptimize",
         "DeoptimizeFrame",
         "RevokeBias",
         "BulkRevokeBias",
+        "EnableBiasedLocking",
         "Cleanup",
+        "HeapDumper",
+        "GC_HeapInspection",
+        "RedefineClasses",
+        "RetransformClasses",
+        "ICBufferFull",
+        "ChangeBreakpoints",
+        "HandshakeFallback",
+        "JFRCheckpoint",
+        "JFROldObject",
+        "ForceSafepoint",
+        "Verify",
+        "Exit",
+        "Halt",
     }
 )
 
@@ -1622,6 +1695,7 @@ def compute_safepoint_stats(
             stats.gc_count += 1
             continue
         segment = record.segment if record.segment is not None else default_segment
+        placed = False
         matched = False
         if segment is not None:
             for wall_clock in (True, False):
@@ -1629,6 +1703,7 @@ def compute_safepoint_stats(
                 lookup = lookups.get((segment, wall_clock))
                 if moment is None or lookup is None:
                     continue
+                placed = True
                 starts, ends = lookup
                 index = bisect_right(starts, moment + SAFEPOINT_MATCH_TOLERANCE_SECONDS) - 1
                 matched = (
@@ -1638,6 +1713,10 @@ def compute_safepoint_stats(
                 break
         if matched:
             stats.gc_count += 1
+        elif placed:
+            # Placed in time against the run's GC pauses with no overlap: a non-GC stop
+            # (covers Java 8, JDK 9-12 without operation names, and uncatalogued VM ops).
+            non_gc.append(record)
         else:
             stats.unmatched_count += 1
     stats.non_gc_count = len(non_gc)
@@ -1672,26 +1751,46 @@ def _ordered_allocation_rate(
     events: list[GCEvent], whole_heap: bool
 ) -> tuple[float | None, str | None, float]:
     """Measure an already ordered run or slice without sorting the same events again."""
-    young = (
+    young_indexed = (
         []
         if whole_heap
-        else [e for e in events if e.young_before_kb is not None and e.young_after_kb is not None]
+        else [
+            (pos, e)
+            for pos, e in enumerate(events)
+            if e.young_before_kb is not None and e.young_after_kb is not None
+        ]
     )
-    if len(young) >= 2:
-        series, basis = young, "young generation"
+    if len(young_indexed) >= 2:
+        positions = [pos for pos, _ in young_indexed]
+        series = [e for _, e in young_indexed]
+        basis = "young generation"
         before = [e.young_before_kb or 0 for e in series]
         after = [e.young_after_kb or 0 for e in series]
+        # Full GCs without young sizes empty the young generation and pause the JVM; do not
+        # bridge across one when computing young-generation allocation intervals.
+        full_positions = [
+            pos
+            for pos, e in enumerate(events)
+            if e.gc_kind == "Full" and (e.young_before_kb is None or e.young_after_kb is None)
+        ]
     else:
+        positions = []
         series = [e for e in events if e.has_heap_data]
         basis = "whole heap"
         before = [e.heap_before_kb for e in series]
         after = [e.heap_after_kb for e in series]
+        full_positions = []
     allocated_kb = 0
     running_seconds = 0.0
     for index in range(1, len(series)):
         earlier, later = series[index - 1], series[index]
         if earlier.segment != later.segment:
             continue
+        if full_positions:
+            left_pos, right_pos = positions[index - 1], positions[index]
+            probe = bisect_right(full_positions, left_pos)
+            if probe < len(full_positions) and full_positions[probe] < right_pos:
+                continue
         # Use the logged durations directly, including fractions of a microsecond.
         gap = (later.timestamp - earlier.timestamp).total_seconds()
         if later.stamp_at_pause_end:
@@ -2091,7 +2190,7 @@ def build_comprehensive_summary(
         for window_seconds in PAUSE_SHARE_WINDOWS_SECONDS:
             worst = max(
                 (
-                    result
+                    (result[0], result[1], segment)
                     for segment, spans in merged_by_run.items()
                     if (
                         result := worst_pause_share(
@@ -2104,7 +2203,7 @@ def build_comprehensive_summary(
             )
             if worst is None:
                 continue
-            paused, offset = worst
+            paused, offset, worst_segment = worst
             first_uptime = events[0].uptime_seconds if not wall_clock else None
             worst_pause_shares.append(
                 PauseShareWindow(
@@ -2114,6 +2213,7 @@ def build_comprehensive_summary(
                     window_start=origin + timedelta(seconds=offset),
                     wall_clock=wall_clock,
                     uptime_seconds=first_uptime + offset if first_uptime is not None else None,
+                    segment=worst_segment,
                 )
             )
 
@@ -2455,7 +2555,9 @@ def build_comprehensive_summary(
         avg_promotion_kb=mean(promotions) if promotions else 0.0,
         total_promoted_kb=total_promoted_kb,
         promotion_rate_mb_sec=(
-            total_promoted_kb / 1024 / runtime_seconds if promotions and runtime_seconds else None
+            total_promoted_kb / 1024 / (runtime_seconds - total_gc_time)
+            if promotions and runtime_seconds > total_gc_time
+            else None
         ),
         allocation_rate_mb_sec=alloc_rate,
         allocation_basis=alloc_basis,
@@ -2490,6 +2592,7 @@ def build_comprehensive_summary(
             allocation_rate_mb_sec=alloc_rate,
             mmu_violations=sum(1 for r in side_records or [] if r.kind == "mmu"),
             thresholds=thresholds,
+            max_heap_by_segment=capacities,
         )
     if "CMS" in gc_type or summary.initial_mark_count:
         summary.cms_metrics = calculate_cms_metrics(events, rate_hours)
@@ -2524,7 +2627,7 @@ def build_comprehensive_summary(
             if ended < span[0] or started > span[1]:
                 continue
             concurrent_seconds_in_span += min(ended, span[1]) - max(started, span[0])
-        elif record.segment is None and lower is None and upper is None:
+        elif ended is None and lower is None and upper is None:
             concurrent_seconds_in_span += record.seconds
         else:
             continue
@@ -2665,11 +2768,19 @@ def build_health_warnings(
     notes.extend(not_assessed_notes(summary))
 
     # ---- health warnings
-    # Full-GC heap occupancy against that run's maximum is the pressure signal.
-    cleaned = cleaned_floors(summary.floor_trend)
-    basis = "max heap" if heap.max_heap_known else "committed heap"
+    # Comparable post-collection occupancy (Full GC, or completed Mixed / CMS sweep floors)
+    # against that run's capacity is the live-set pressure signal.
     trend = summary.floor_trend
-    pressures = [(floor, "Heap", "max heap") for floor in cleaned]
+    basis = "max heap" if heap.max_heap_known else "committed heap"
+    floors_for_pressure = comparable_floors(trend)
+    pressures = [
+        (
+            floor,
+            "Old generation" if floor.measurement.startswith("old-generation") else "Heap",
+            "its capacity" if floor.measurement.startswith("old-generation") else "max heap",
+        )
+        for floor in floors_for_pressure
+    ]
     if summary.peak_post_full_old is not None:
         pressures.append((summary.peak_post_full_old, "Old generation", "its capacity"))
     if pressures:
@@ -2679,11 +2790,16 @@ def build_health_warnings(
             f"{subject} was {peak:.1f}% of {of} right after {fullest.source} at "
             f"{format_time(fullest.timestamp, fullest.wall_clock, fullest.uptime_seconds)}"
         )
+        post_label = (
+            "high post-Full-GC occupancy"
+            if fullest.measurement == "post-Full-GC heap occupancy"
+            or fullest is summary.peak_post_full_old
+            else "high post-GC occupancy"
+        )
         if peak > t.heap_critical_percentage:
             warn(
                 "heap_occupancy",
-                f"CRITICAL: {where} (threshold {t.heap_critical_percentage:.0f}%) - "
-                "high post-Full-GC occupancy",
+                f"CRITICAL: {where} (threshold {t.heap_critical_percentage:.0f}%) - {post_label}",
             )
         elif peak > t.heap_warning_percentage:
             warn(

@@ -212,17 +212,47 @@ def _timeline(result: AnalysisResult) -> str:
 
 def log_name_cleaner(paths: list[Path], *, hide_log_names: bool) -> CleanText:
     """Replace each log's full path with its name, or with "log 1", "log 2", ... to hide it."""
-    replacements: dict[str, str] = {}
+    if not paths:
+        return lambda text: text
+    full_replacements: dict[str, str] = {}
+    name_replacements: dict[str, str] = {}
+    short_replacements: dict[str, str] = {}
     for number, path in enumerate(paths, start=1):
         shown = f"log {number}" if hide_log_names else path.name
-        replacements[str(path)] = shown
+        full_replacements[str(path)] = shown
         if hide_log_names:
-            replacements[path.name] = shown
-    # longest first: one path or name can be the start of another
-    found = re.compile(
-        "|".join(re.escape(key) for key in sorted(replacements, key=len, reverse=True))
+            if "." in path.name or len(path.name) > 4:
+                name_replacements[path.name] = shown
+            else:
+                # Short extensionless names like "gc" or "log" only match in filename slots
+                # (exact cell, sample prefix "gc:L12", or comma-separated file lists).
+                short_replacements[path.name] = shown
+    all_replacements = {**short_replacements, **name_replacements, **full_replacements}
+    parts = [re.escape(key) for key in sorted(full_replacements, key=len, reverse=True)]
+    parts.extend(
+        rf"(?<![A-Za-z0-9_.-]){re.escape(key)}(?![A-Za-z0-9_.-])"
+        for key in sorted(name_replacements, key=len, reverse=True)
+        if key not in full_replacements
     )
-    return lambda text: found.sub(lambda match: replacements[match[0]], text)
+    parts.extend(
+        rf"(?:^|(?<=, )){re.escape(key)}(?=$|:L\d+|, )"
+        for key in sorted(short_replacements, key=len, reverse=True)
+        if key not in full_replacements
+    )
+    found = re.compile("|".join(parts))
+    return lambda text: found.sub(lambda match: all_replacements[match[0]], text)
+
+
+def _clean_finding(finding: Finding, clean: CleanText) -> Finding:
+    return finding.model_copy(
+        update={
+            "title": clean(finding.title),
+            "when": clean(finding.when),
+            "evidence": [clean(item) for item in finding.evidence],
+            "action": clean(finding.action),
+            "source": clean(finding.source),
+        }
+    )
 
 
 def clean_section(section: Section, clean: CleanText) -> Section:
@@ -233,6 +263,7 @@ def clean_section(section: Section, clean: CleanText) -> Section:
         rows=[(clean(label), clean(value)) for label, value in section.rows],
         table_rows=[[clean(cell) for cell in row] for row in section.table_rows],
         items=[clean(item) for item in section.items],
+        findings=[_clean_finding(finding, clean) for finding in section.findings],
     )
 
 

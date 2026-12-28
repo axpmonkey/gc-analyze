@@ -39,7 +39,8 @@ from ..atomic import write_text_atomic
 from ..findings import overall_status
 from ..models import DiagnosticThresholds, GCEvent
 from ..outputs import AnalysisReport, build_report
-from ..pipeline import AnalysisResult, run_analysis
+from ..pipeline import AnalysisResult, analyze_loaded, load_files
+from ..segments import LoadedFile
 from .choices import (
     ALL_KEYS,
     CHOICE_GROUPS,
@@ -76,12 +77,29 @@ EXPORT_SUFFIXES = {
 WELCOME_TEXT = "Open a GC log, or drop one here."
 
 
+type PathsSignature = tuple[tuple[Path, int, int], ...]
+
+
+def _paths_signature(paths: list[Path]) -> PathsSignature | None:
+    """(resolved path, mtime_ns, size) for cache validation; None if any file cannot be stat'd."""
+    entries: list[tuple[Path, int, int]] = []
+    for path in paths:
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        entries.append((path.resolve(), stat.st_mtime_ns, stat.st_size))
+    return tuple(entries)
+
+
 @dataclass(frozen=True, slots=True)
 class LoadedAnalysis:
     """What the worker hands back to the window."""
 
     report: AnalysisReport
     data: TimelineData
+    files: list[LoadedFile]
+    signature: PathsSignature | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +145,8 @@ class AnalysisTask(QRunnable):
         segment: str,
         time_range: TimeRange | None = None,
         workload: str = "server",
+        loaded_files: list[LoadedFile] | None = None,
+        signature: PathsSignature | None = None,
     ) -> None:
         super().__init__()
         self.setAutoDelete(False)  # the window holds it until its result has been delivered
@@ -134,6 +154,8 @@ class AnalysisTask(QRunnable):
         self._request, self._paths, self._segment = request, paths, segment
         self._time_range = time_range
         self._workload = workload
+        self._loaded_files = loaded_files
+        self._signature = signature
 
     @override
     def run(self) -> None:
@@ -141,8 +163,11 @@ class AnalysisTask(QRunnable):
             start = end = None
             if self._time_range is not None:
                 start, end = (moment.isoformat() for moment in self._time_range.times())
-            result = run_analysis(
-                self._paths,
+            files = (
+                self._loaded_files if self._loaded_files is not None else load_files(self._paths)
+            )
+            result = analyze_loaded(
+                files,
                 segment=self._segment,
                 start=start,
                 end=end,
@@ -150,7 +175,12 @@ class AnalysisTask(QRunnable):
             )
             if not result.events:
                 raise ValueError("No GC pauses in this range")
-            loaded = LoadedAnalysis(build_report(result), build_timeline_data(result))
+            loaded = LoadedAnalysis(
+                build_report(result),
+                build_timeline_data(result),
+                files,
+                self._signature if self._signature is not None else _paths_signature(self._paths),
+            )
         except (ValueError, OSError) as exc:
             self.signals.failed.emit(self._request, str(exc))
         except Exception as exc:  # a worker must report every failure or the window waits on
@@ -211,6 +241,7 @@ class MainWindow(QMainWindow):
         self._time_range: TimeRange | None = None  # part of the log being shown, None for all
         self._requested_range: TimeRange | None = None
         self._whole_log: LoadedAnalysis | None = None  # to go back to without reading it again
+        self._cached_files: tuple[PathsSignature, list[LoadedFile]] | None = None
         self._tasks: dict[int, AnalysisTask] = {}
         self._changing_choices = False
 
@@ -450,8 +481,22 @@ class MainWindow(QMainWindow):
         self._requested_range = time_range
         if time_range is None:
             self._whole_log = None
+        signature = _paths_signature(paths)
+        cached = (
+            self._cached_files[1]
+            if self._cached_files is not None
+            and signature is not None
+            and self._cached_files[0] == signature
+            else None
+        )
         task = AnalysisTask(
-            self._request, paths, segment, time_range, self.workload_choice.currentText()
+            self._request,
+            paths,
+            segment,
+            time_range,
+            self.workload_choice.currentText(),
+            loaded_files=cached,
+            signature=signature,
         )
         task.signals.finished.connect(self._show_analysis)
         task.signals.failed.connect(self._show_failure)
@@ -466,6 +511,8 @@ class MainWindow(QMainWindow):
         self._tasks.pop(request, None)
         if request != self._request:
             return  # another log was opened in the meantime
+        if loaded.signature is not None:
+            self._cached_files = (loaded.signature, loaded.files)
         self._time_range = self._requested_range
         if self._time_range is None:
             self._whole_log = loaded

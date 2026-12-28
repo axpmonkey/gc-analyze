@@ -75,9 +75,6 @@ def parse_jvm_heap_config(log_lines: list[str]) -> JVMHeapConfig | None:
         "max_gc_pause_millis": re.compile(r"-XX:MaxGCPauseMillis=(\d+)"),
         "gc_time_ratio": re.compile(r"-XX:GCTimeRatio=(\d+)"),
         "adaptive_size_policy_weight": re.compile(r"-XX:AdaptiveSizePolicyWeight=(\d+)"),
-        "initial_ram_percentage": re.compile(r"-XX:InitialRAMPercentage=(\d+)"),
-        "min_ram_percentage": re.compile(r"-XX:MinRAMPercentage=(\d+)"),
-        "max_ram_percentage": re.compile(r"-XX:MaxRAMPercentage=(\d+)"),
         "max_ram_fraction": re.compile(r"-XX:MaxRAMFraction=(\d+)"),
         "thread_stack_size_kb": re.compile(r"-XX:ThreadStackSize=(\d+)"),
         "initiating_heap_occupancy_percent": re.compile(
@@ -104,14 +101,22 @@ def parse_jvm_heap_config(log_lines: list[str]) -> JVMHeapConfig | None:
         "cms_wait_duration": re.compile(r"-XX:CMSWaitDuration=(\d+)"),
     }
 
+    float_patterns = {
+        "initial_ram_percentage": re.compile(r"-XX:InitialRAMPercentage=(\d+(?:\.\d+)?)"),
+        "min_ram_percentage": re.compile(r"-XX:MinRAMPercentage=(\d+(?:\.\d+)?)"),
+        "max_ram_percentage": re.compile(r"-XX:MaxRAMPercentage=(\d+(?:\.\d+)?)"),
+    }
+
     bool_patterns = {
-        "always_pre_touch": re.compile(r"-XX:\+AlwaysPreTouch"),
-        "heap_dump_on_out_of_memory_error": re.compile(r"-XX:\+HeapDumpOnOutOfMemoryError"),
-        "use_adaptive_size_policy": re.compile(r"-XX:\+UseAdaptiveSizePolicy"),
+        "always_pre_touch": re.compile(r"-XX:([+-])AlwaysPreTouch\b"),
+        "heap_dump_on_out_of_memory_error": re.compile(r"-XX:([+-])HeapDumpOnOutOfMemoryError\b"),
+        "use_adaptive_size_policy": re.compile(r"-XX:([+-])UseAdaptiveSizePolicy\b"),
         "use_adaptive_size_policy_footprint_goal": re.compile(
-            r"-XX:\+UseAdaptiveSizePolicyFootprintGoal"
+            r"-XX:([+-])UseAdaptiveSizePolicyFootprintGoal\b"
         ),
-        "use_cms_initiating_occupancy_only": re.compile(r"-XX:\+UseCMSInitiatingOccupancyOnly"),
+        "use_cms_initiating_occupancy_only": re.compile(
+            r"-XX:([+-])UseCMSInitiatingOccupancyOnly\b"
+        ),
     }
 
     # Also support -Xms, -Xmx, -Xmn formats
@@ -120,6 +125,7 @@ def parse_jvm_heap_config(log_lines: list[str]) -> JVMHeapConfig | None:
     xmn_pattern = re.compile(r"-Xmn(\d+)([kmgKMG])?")
 
     # Search for CommandLine flags
+    config_dict: dict[str, Any] = {}
     for line in log_lines:
         if match := commandline_pattern.search(line):
             flags_str = match.group(1)
@@ -128,19 +134,20 @@ def parse_jvm_heap_config(log_lines: list[str]) -> JVMHeapConfig | None:
         else:
             flags_str = None
         if flags_str is not None:
-            config_dict: dict[str, Any] = {}
-
             # Parse byte-value flags
             for field, pattern in byte_patterns.items():
                 if field_match := pattern.search(flags_str):
-                    value = int(field_match.group(1))
-                    config_dict[field] = value
+                    config_dict[field] = int(field_match.group(1))
 
             # Parse integer/percentage flags
             for field, pattern in int_patterns.items():
                 if field_match := pattern.search(flags_str):
-                    value = int(field_match.group(1))
-                    config_dict[field] = value
+                    config_dict[field] = int(field_match.group(1))
+
+            # Parse floating-point flags (HotSpot prints double flags like 75.500000)
+            for field, pattern in float_patterns.items():
+                if field_match := pattern.search(flags_str):
+                    config_dict[field] = float(field_match.group(1))
 
             # Parse -Xms, -Xmx, -Xmn (convert to bytes, override if present)
             if xms := xms_pattern.search(flags_str):
@@ -154,46 +161,47 @@ def parse_jvm_heap_config(log_lines: list[str]) -> JVMHeapConfig | None:
             if xmn := xmn_pattern.search(flags_str):
                 config_dict["new_size_bytes"] = parse_jvm_size_to_bytes(xmn.group(1), xmn.group(2))
 
-            # Parse boolean flags
+            # Parse boolean flags (both +enabled and -disabled)
             for field, pattern in bool_patterns.items():
-                if pattern.search(flags_str):
-                    config_dict[field] = True
+                if bool_match := pattern.search(flags_str):
+                    config_dict[field] = bool_match.group(1) == "+"
 
             if config_dict:
-                return JVMHeapConfig(**config_dict)
+                break
 
-    # No CommandLine flags (unified logging, JDK 9+): pick up what the startup lines state.
+    # Pick up what unified startup lines state (also fills fields missing from -XX: lines).
     # The max heap is resolved separately (parse_max_heap_from_log) so its source is labelled.
+    from_flags = set(config_dict)
     unified_region_size_pattern = re.compile(
         r"Heap region size:\s*(\d+)\s*(MB|KB|M|K)?", re.IGNORECASE
     )
     unified_workers_pattern = re.compile(r"Using\s+(\d+)\s+workers?\s+of\s+(\d+)")
 
-    unified_config: dict[str, Any] = {}
-
     for line in log_lines:
-        if match := unified_region_size_pattern.search(line):
+        if "g1_heap_region_size_bytes" not in from_flags and (
+            match := unified_region_size_pattern.search(line)
+        ):
             size_value = int(match.group(1))
             unit = (match.group(2) or "M").upper()
             multiplier = 1024 if unit in ("KB", "K") else 1024 * 1024
-            unified_config["g1_heap_region_size_bytes"] = size_value * multiplier
-        if "parallel_gc_threads" not in unified_config and (
+            config_dict["g1_heap_region_size_bytes"] = size_value * multiplier
+        if "parallel_gc_threads" not in config_dict and (
             match := unified_workers_pattern.search(line)
         ):
-            unified_config["parallel_gc_threads"] = int(match.group(2))
+            config_dict["parallel_gc_threads"] = int(match.group(2))
         if "[gc,init" in line:
             # JDK 17+ prints the sizing the JVM settled on, whatever flags produced it
             for pattern, field in _INIT_SIZES:
-                if field not in unified_config and (match := pattern.search(line)):
-                    unified_config[field] = int(
+                if field not in config_dict and (match := pattern.search(line)):
+                    config_dict[field] = int(
                         float(match.group("value")) * _UNIT_BYTES[match.group("unit")]
                     )
             for pattern, field in _INIT_COUNTS:
-                if field not in unified_config and (match := pattern.search(line)):
-                    unified_config[field] = int(match.group("count"))
+                if field not in config_dict and (match := pattern.search(line)):
+                    config_dict[field] = int(match.group("count"))
 
-    if unified_config:
-        return JVMHeapConfig(**unified_config)
+    if config_dict:
+        return JVMHeapConfig(**config_dict)
 
     return None
 
