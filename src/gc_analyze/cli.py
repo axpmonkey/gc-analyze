@@ -24,7 +24,17 @@ from .jvm_config import parse_size_argument
 from .models import DiagnosticThresholds
 from .outputs import EXIT_CANNOT_ANALYZE, build_report, exit_code
 from .pipeline import NoEventsError, parse_time_option, run_analysis
-from .report import GC_ANALYZE_THEME, console, render_rich
+from .report import GC_ANALYZE_THEME, TerminalView, console, render_rich
+
+TERMINAL_VIEWS: dict[str, TerminalView] = {
+    "triage": "triage",
+    "all": "all",
+    "summary": "summary",
+    "findings": "findings",
+    "latency": "latency",
+    "memory": "memory",
+    "config": "config",
+}
 
 # Status messages when the report itself is written to stdout (--json -, --brief): kept off
 # stdout so the report can be piped
@@ -208,6 +218,22 @@ def analyze(
     overhead_critical: Annotated[
         float | None, typer.Option("--overhead-critical", max=100, help="Pause share critical (%)")
     ] = None,
+    full: Annotated[
+        bool,
+        typer.Option(
+            "--full",
+            help="Show every detail table and appendix in the terminal (default is triage view)",
+        ),
+    ] = False,
+    section: Annotated[
+        str,
+        typer.Option(
+            "--section",
+            help=(
+                "Terminal chapter to show: triage, all, summary, findings, latency, memory, config"
+            ),
+        ),
+    ] = "triage",
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Show parsing details")] = False,
     profile: Annotated[bool, typer.Option("--profile", help="Show profiling statistics")] = False,
     profile_output: Annotated[
@@ -228,6 +254,11 @@ def analyze(
         raise typer.BadParameter(
             "--json - and --brief both write to stdout; pass --output for --brief"
         )
+    if section not in TERMINAL_VIEWS:
+        raise typer.BadParameter(
+            f"--section must be one of {', '.join(TERMINAL_VIEWS)}. Received {section!r}"
+        )
+    terminal_view: TerminalView = "all" if full else TERMINAL_VIEWS[section]
     profiler = cProfile.Profile() if profile else None
 
     try:
@@ -323,7 +354,20 @@ def analyze(
         elif brief and output is None:
             sys.stdout.write(report.markdown(brief=True))
         else:
-            render_rich(report.sections)
+            limits: list[str] = list(summary.observation_limits)
+            if not summary.heap.max_heap_known and len(summary.max_heap_by_segment) <= 1:
+                limits.append("max heap unavailable")
+            if summary.safepoint_stats is None:
+                limits.append("no safepoint timing")
+            if summary.cpu_stats is None:
+                limits.append("no CPU timing")
+            render_rich(
+                report.sections,
+                kpi_cards=report.kpi_cards,
+                full=full,
+                view=terminal_view,
+                data_limits=limits,
+            )
         if output is not None:
             write_text_atomic(output, report.markdown(brief=brief))
             notify.print(f"\n[success]✓ Summary exported to {escape_markup(str(output))}[/success]")

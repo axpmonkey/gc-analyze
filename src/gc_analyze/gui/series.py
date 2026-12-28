@@ -16,15 +16,24 @@ from typing import Literal
 import numpy as np
 from numpy.typing import NDArray
 
-from ..analysis import merge_intervals
+from ..analysis import (
+    classify_safepoints,
+    format_duration,
+    format_size_kb,
+    merge_intervals,
+    percentile_sorted,
+)
+from ..events import OLD_AFTER_ABOVE_CAPACITY
 from ..models import GC_KINDS, FloorPoint, FloorTrend, GCEvent, JVMRestart, SideRecord
 from ..pipeline import AnalysisResult
+from .choices import SAFEPOINT_KEY
 
 type FloatArray = NDArray[np.float64]
-type Panel = Literal["heap", "spaces", "pauses", "share"]
+type Panel = Literal["heap", "spaces", "metaspace", "pauses", "rates", "share"]
 type SeriesStyle = Literal["line", "points", "bars"]
 type SizePair = tuple[int | None, int | None]  # KB before and after a pause
 
+KB_PER_MB = 1024.0
 KB_PER_GB = 1024.0 * 1024.0
 NOT_RECORDED = "This log does not record it"
 # Slice lengths for the share of time paused; the shortest giving at most SHARE_MAX_SLICES
@@ -33,6 +42,7 @@ SHARE_SLICE_SECONDS: tuple[float, ...] = (
     *(3600.0, 7200.0, 10800.0, 21600.0, 43200.0, 86400.0),
 )
 SHARE_MAX_SLICES = 240
+RATE_MAX_SLICES = 180
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +67,14 @@ class TimelineData:
     pause_starts: FloatArray
     pause_seconds: FloatArray
     full_gc_times: FloatArray
+    failure_times: FloatArray
+    failures_unavailable_reason: str | None
+    change_times: FloatArray
+    change_descriptions: list[str]
+    changes_unavailable_reason: str | None
+    safepoint_events: list[SideRecord]
+    safepoint_times: FloatArray
+    safepoint_seconds: FloatArray
     cycle_starts: FloatArray
     cycle_ends: FloatArray
     cycles_unavailable_reason: str | None
@@ -70,6 +88,11 @@ class TimelineData:
     utc_offset_seconds: float
     start: float
     end: float
+    metaspace_unit: Literal["MiB", "GiB"] = "MiB"
+    pause_warning_seconds: float = 5.0
+    max_gc_pause_seconds: float | None = None
+    ihop_gb: float | None = None
+    ihop_label: str = ""
     offset_times: FloatArray = field(default_factory=lambda: np.asarray([], dtype=np.float64))
     offset_values: FloatArray = field(default_factory=lambda: np.asarray([], dtype=np.float64))
 
@@ -88,6 +111,27 @@ class TimelineData:
         )
         return self.restarts[int(near[0])] if near.size else None
 
+    def change_near(self, moment: float, tolerance_seconds: float) -> str | None:
+        """Description of a detected regime or floor step change near ``moment``."""
+        if not self.change_times.size:
+            return None
+        distances = np.abs(self.change_times - moment)
+        index = int(np.argmin(distances))
+        if float(distances[index]) <= tolerance_seconds:
+            return self.change_descriptions[index]
+        return None
+
+    def safepoint_near(self, moment: float, tolerance_seconds: float) -> SideRecord | None:
+        """Longest non-GC safepoint within reach of ``moment``."""
+        if not self.safepoint_times.size:
+            return None
+        low = int(np.searchsorted(self.safepoint_times, moment - tolerance_seconds, side="left"))
+        high = int(np.searchsorted(self.safepoint_times, moment + tolerance_seconds, side="right"))
+        if high <= low:
+            return None
+        best = low + int(np.argmax(self.safepoint_seconds[low:high]))
+        return self.safepoint_events[best]
+
     def longest_pause_near(self, moment: float, tolerance_seconds: float) -> tuple[int, int] | None:
         """(event index, pauses in reach): the longest pause around ``moment``.
 
@@ -98,6 +142,33 @@ class TimelineData:
         if high <= low:
             return None
         return low + int(np.argmax(self.pause_seconds[low:high])), high - low
+
+    def window_stats(self, low: float, high: float) -> str:
+        """Concise live stats for a highlighted time span ``[low, high]``."""
+        if high <= low:
+            return ""
+        first = int(np.searchsorted(self.pause_starts, low, side="left"))
+        last = int(np.searchsorted(self.pause_starts, high, side="right"))
+        if last <= first:
+            return f"Selection ({format_duration(high - low)}): no GC pauses"
+        slice_pauses = sorted(self.pause_seconds[first:last].tolist())
+        count = len(slice_pauses)
+        longest = slice_pauses[-1]
+        edges = _array([low, high])
+        paused = float(np.diff(_overlap_up_to(self.pause_spans, edges))[0])
+        observed = float(np.diff(_overlap_up_to(self.run_spans, edges))[0])
+        share = f" · {paused / observed * 100:.1f}% paused" if observed > 0 else ""
+        full_count = sum(1 for e in self.events[first:last] if e.gc_kind == "Full")
+        full_text = f" · {full_count} Full" if full_count else ""
+        p99 = (
+            f" · P99 {format_duration(percentile_sorted(slice_pauses, 99))}"
+            if count >= 100
+            else f" · P95 {format_duration(percentile_sorted(slice_pauses, 95))}"
+        )
+        return (
+            f"Selected {format_duration(high - low)}: {count:,} pauses{full_text}"
+            f"{p99} · Max {format_duration(longest)}{share}"
+        )
 
 
 def _array(values: list[float]) -> FloatArray:
@@ -211,9 +282,12 @@ def thin_scatter_points(
 
 
 def _before_after_line(
-    events: list[GCEvent], sizes: Callable[[GCEvent], SizePair]
+    events: list[GCEvent],
+    sizes: Callable[[GCEvent], SizePair],
+    *,
+    unit_kb: float = KB_PER_GB,
 ) -> tuple[FloatArray, FloatArray]:
-    """Occupancy in GB rising to each pause and dropping across it, broken between JVM runs.
+    """Occupancy rising to each pause and dropping across it, broken between JVM runs.
 
     Groups by JVM run so overlapping runs (two servers opened together) keep intact lines
     instead of shattering into NaN-separated singletons.
@@ -234,10 +308,10 @@ def _before_after_line(
             start, end = event.pause_start.timestamp(), event.pause_end.timestamp()
             if before is not None:
                 xs.append(start)
-                ys.append(before / KB_PER_GB)
+                ys.append(before / unit_kb)
             if after is not None:
                 xs.append(end)
-                ys.append(after / KB_PER_GB)
+                ys.append(after / unit_kb)
         if not xs:
             continue
         # Log clocks resolve milliseconds, so back-to-back pauses within one run can overlap
@@ -312,6 +386,138 @@ def _run_spans(events: list[GCEvent]) -> dict[int, tuple[float, float]]:
         low, high = spans.get(event.segment, (start, end))
         spans[event.segment] = min(low, start), max(high, end)
     return spans
+
+
+def _bucket_rates(
+    samples: list[tuple[int, float, float, float]], span_seconds: float
+) -> tuple[FloatArray, FloatArray]:
+    """Aggregate ``(segment, moment, kb, mutator_seconds)`` into time-weighted MiB/s buckets."""
+    if not samples:
+        return _array([]), _array([])
+    by_run: dict[int, list[tuple[float, float, float]]] = {}
+    for segment, moment, kb, seconds in samples:
+        by_run.setdefault(segment, []).append((moment, kb, seconds))
+    slice_len = max(1.0, share_slice_length(max(span_seconds, 1.0)))
+    # Choose a slice giving up to RATE_MAX_SLICES buckets for readable rate curves
+    if span_seconds > 0 and span_seconds / slice_len > RATE_MAX_SLICES:
+        slice_len = span_seconds / RATE_MAX_SLICES
+    out_x: list[FloatArray] = []
+    out_y: list[FloatArray] = []
+    for run_samples in sorted(by_run.values(), key=lambda item: item[0][0]):
+        origin = run_samples[0][0]
+        buckets: dict[int, list[float]] = {}
+        for moment, kb, seconds in run_samples:
+            idx = int((moment - origin) // slice_len)
+            acc = buckets.get(idx)
+            if acc is None:
+                buckets[idx] = [kb, seconds]
+            else:
+                acc[0] += kb
+                acc[1] += seconds
+        xs: list[float] = []
+        ys: list[float] = []
+        for idx in sorted(buckets):
+            kb, seconds = buckets[idx]
+            if seconds > 0:
+                xs.append(origin + (idx + 0.5) * slice_len)
+                ys.append(kb / KB_PER_MB / seconds)
+        if not xs:
+            continue
+        if out_x:
+            out_x.append(np.asarray([xs[0]], dtype=np.float64))
+            out_y.append(np.asarray([np.nan], dtype=np.float64))
+        out_x.append(_array(xs))
+        out_y.append(_array(ys))
+    if not out_x:
+        return _array([]), _array([])
+    return np.concatenate(out_x), np.concatenate(out_y)
+
+
+def _allocation_rate_series(
+    events: list[GCEvent], *, whole_heap: bool, span_seconds: float
+) -> tuple[FloatArray, FloatArray]:
+    """Time-series allocation rate (MiB/s) matching ``analysis._ordered_allocation_rate``."""
+    by_run: dict[int, list[GCEvent]] = {}
+    for event in events:
+        by_run.setdefault(event.segment, []).append(event)
+    samples: list[tuple[int, float, float, float]] = []
+    for segment, run_events in by_run.items():
+        use_young = (
+            not whole_heap
+            and sum(
+                1
+                for e in run_events
+                if e.young_before_kb is not None and e.young_after_kb is not None
+            )
+            >= 2
+        )
+        previous_after: int | None = None
+        previous_end: float | None = None
+        for event in run_events:
+            if use_young:
+                if event.young_before_kb is None or event.young_after_kb is None:
+                    if event.gc_kind == "Full":
+                        previous_after = None
+                        previous_end = None
+                    continue
+                before_kb, after_kb = event.young_before_kb, event.young_after_kb
+            else:
+                if not event.has_heap_data:
+                    continue
+                before_kb, after_kb = event.heap_before_kb, event.heap_after_kb
+            start = event.pause_start.timestamp()
+            end = event.pause_end.timestamp()
+            if previous_after is not None and previous_end is not None:
+                gap = start - previous_end
+                if gap > 0:
+                    samples.append((segment, start, float(max(0, before_kb - previous_after)), gap))
+            previous_after = after_kb
+            previous_end = end
+    return _bucket_rates(samples, span_seconds)
+
+
+def _promotion_rate_series(
+    events: list[GCEvent], *, span_seconds: float
+) -> tuple[FloatArray, FloatArray]:
+    """Time-series promotion rate (MiB/s) matching ``analysis._ordered_promotion_rate``."""
+    by_run: dict[int, list[GCEvent]] = {}
+    for event in events:
+        by_run.setdefault(event.segment, []).append(event)
+    samples: list[tuple[int, float, float, float]] = []
+    for segment, run_events in by_run.items():
+        last_end: float | None = None
+        has_collecting = False
+        cycle_seconds = 0.0
+        for event in run_events:
+            start = event.pause_start.timestamp()
+            end = event.pause_end.timestamp()
+            if last_end is None:
+                last_end = end
+                has_collecting = event.gc_kind in ("Young", "Mixed", "Full")
+                cycle_seconds = 0.0
+                continue
+            if start > last_end:
+                cycle_seconds += start - last_end
+            last_end = max(last_end, end)
+            if event.gc_kind not in ("Young", "Mixed", "Full"):
+                continue
+            if (
+                has_collecting
+                and cycle_seconds > 0
+                and event.gc_kind == "Young"
+                and event.old_before_kb is not None
+                and event.old_after_kb is not None
+                and OLD_AFTER_ABOVE_CAPACITY not in event.data_inconsistencies
+            ):
+                promoted = (
+                    event.promoted_kb
+                    if event.promoted_kb is not None
+                    else max(0, event.old_after_kb - event.old_before_kb)
+                )
+                samples.append((segment, start, float(promoted), cycle_seconds))
+            has_collecting = True
+            cycle_seconds = 0.0
+    return _bucket_rates(samples, span_seconds)
 
 
 def _trend_line(
@@ -407,6 +613,28 @@ def cycle_spans(records: list[SideRecord], *, wall_clock: bool) -> list[tuple[fl
     return merge_intervals(spans)
 
 
+def _non_gc_safepoint_points(
+    records: list[SideRecord], events: list[GCEvent], *, wall_clock: bool
+) -> tuple[list[SideRecord], FloatArray, FloatArray]:
+    """Non-GC safepoints placed on the timeline axis, sorted by time."""
+    _, non_gc, _ = classify_safepoints(records, events)
+    placed: list[tuple[float, SideRecord]] = []
+    for record in non_gc:
+        if wall_clock and record.timestamp is not None:
+            moment = record.timestamp.timestamp() - record.seconds
+        elif not wall_clock and record.uptime_seconds is not None:
+            moment = max(0.0, record.uptime_seconds - record.seconds)
+        else:
+            continue
+        placed.append((moment, record))
+    placed.sort(key=lambda item: item[0])
+    return (
+        [record for _, record in placed],
+        _array([moment for moment, _ in placed]),
+        _array([record.seconds for _, record in placed]),
+    )
+
+
 def _restarts_shown(
     result: AnalysisResult, shown_runs: set[int]
 ) -> tuple[list[tuple[JVMRestart, float, float]], str | None]:
@@ -425,6 +653,62 @@ def _restarts_shown(
     if not all(restart.wall_clock for restart in result.restarts):
         return [], "This log has no dates, so its JVM runs cannot share one time line"
     return [], 'Set "JVM run" to "All runs" to see the restarts'
+
+
+def _ihop_reference(result: AnalysisResult) -> tuple[float | None, str]:
+    """G1 IHOP or CMS initiating threshold in GiB when a single max heap is known."""
+    summary = result.summary
+    heap = summary.heap
+    if (
+        len(summary.max_heap_by_segment) > 1
+        or not heap.max_heap_known
+        or not heap.max_heap_kb
+        or heap.exceeds_max_heap
+    ):
+        return None, ""
+    max_gb = heap.max_heap_kb / KB_PER_GB
+    config = summary.jvm_heap_config
+    if summary.is_g1:
+        if config and config.initiating_heap_occupancy_percent is not None:
+            pct = config.initiating_heap_occupancy_percent
+            return max_gb * pct / 100.0, f"IHOP {pct}%"
+        if summary.g1_metrics and summary.g1_metrics.median_marking_start_pct is not None:
+            pct_f = summary.g1_metrics.median_marking_start_pct
+            return max_gb * pct_f / 100.0, f"Mark start ~{pct_f:.0f}%"
+    elif config and config.cms_initiating_occupancy_fraction is not None:
+        pct = config.cms_initiating_occupancy_fraction
+        return max_gb * pct / 100.0, f"CMS threshold {pct}%"
+    return None, ""
+
+
+def _detected_changes(
+    result: AnalysisResult,
+    floor_time: Callable[[FloorPoint], float],
+    *,
+    wall_clock: bool,
+) -> tuple[FloatArray, list[str]]:
+    """Timestamps and labels of Pettitt pause changes and floor step jumps."""
+    changes: list[tuple[float, str]] = []
+    for change in result.summary.pause_changes:
+        moment = (
+            change.began.timestamp()
+            if wall_clock
+            else (change.uptime_seconds if change.uptime_seconds is not None else None)
+        )
+        if moment is None:
+            continue
+        direction = "longer" if change.is_worse else "shorter"
+        changes.append((moment, f"Pause regime change: {change.kind} pauses became {direction}"))
+    if step := result.summary.floor_trend.step_change:
+        changes.append(
+            (
+                floor_time(step.after),
+                f"Floor step jump: {format_size_kb(step.before.value_kb)} → "
+                f"{format_size_kb(step.after.value_kb)}",
+            )
+        )
+    changes.sort(key=lambda item: item[0])
+    return _array([moment for moment, _ in changes]), [desc for _, desc in changes]
 
 
 def build_timeline_data(result: AnalysisResult) -> TimelineData:
@@ -503,13 +787,32 @@ def build_timeline_data(result: AnalysisResult) -> TimelineData:
             lambda e: (e.old_before_kb, e.old_after_kb),
         ),
         ("humongous", "Humongous", lambda e: (e.humongous_before_kb, e.humongous_after_kb)),
-        ("metaspace", "Metaspace", lambda e: (e.metaspace_before_kb, e.metaspace_after_kb)),
     )
     for key, label, sizes in spaces:
         missing = NOT_RECORDED
         if key == "humongous" and not result.summary.is_g1:
             missing = "Only the G1 collector has humongous regions"
         add(key, label, "spaces", _before_after_line(events, sizes), missing=missing)
+
+    # Metaspace gets its own auto-scaled panel so ~100 MiB leaks aren't flattened against GiB Old
+    peak_meta_kb = max(
+        (
+            max(e.metaspace_before_kb or 0, e.metaspace_after_kb or 0)
+            for e in events
+            if e.metaspace_before_kb is not None or e.metaspace_after_kb is not None
+        ),
+        default=0,
+    )
+    metaspace_unit: Literal["MiB", "GiB"] = "GiB" if peak_meta_kb >= KB_PER_GB else "MiB"
+    meta_divisor = KB_PER_GB if metaspace_unit == "GiB" else KB_PER_MB
+    add(
+        "metaspace",
+        "Metaspace",
+        "metaspace",
+        _before_after_line(
+            events, lambda e: (e.metaspace_before_kb, e.metaspace_after_kb), unit_kb=meta_divisor
+        ),
+    )
 
     for kind in GC_KINDS:
         chosen = [event for event in events if event.gc_kind == kind]
@@ -521,14 +824,58 @@ def build_timeline_data(result: AnalysisResult) -> TimelineData:
         missing = "No pauses of this kind in this log"
         add(f"pause_{kind}", label, "pauses", points, style="points", missing=missing)
 
+    safepoint_events, sp_times, sp_seconds = _non_gc_safepoint_points(
+        result.side_records, events, wall_clock=wall_clock
+    )
+    sp_label = (
+        f"Non-GC safepoints ({len(safepoint_events):,})"
+        if safepoint_events
+        else "Non-GC safepoints"
+    )
+    add(
+        SAFEPOINT_KEY,
+        sp_label,
+        "pauses",
+        (sp_times, sp_seconds),
+        style="points",
+        missing="No non-GC safepoints logged",
+    )
+
     runs = _run_spans(events)
     run_spans = merge_intervals(list(runs.values()))
+    span_seconds = (run_spans[-1][1] - run_spans[0][0]) if run_spans else 0.0
+    add(
+        "alloc_rate",
+        "Allocation rate",
+        "rates",
+        _allocation_rate_series(events, whole_heap=result.summary.is_g1, span_seconds=span_seconds),
+        missing="Need at least two pauses with heap sizes for allocation rate",
+    )
+    add(
+        "promo_rate",
+        "Promotion rate",
+        "rates",
+        _promotion_rate_series(events, span_seconds=span_seconds),
+        missing="Need Young GCs with old-gen sizes for promotion rate",
+    )
+
     pause_spans = merge_intervals(
         [(event.pause_start.timestamp(), event.pause_end.timestamp()) for event in events]
     )
     slice_starts, share, _, _ = paused_share(pause_spans, run_spans)
     add("paused_share", "% of time paused", "share", (slice_starts, share), style="bars")
 
+    failure_times = _array(
+        [
+            event.pause_start.timestamp()
+            for event in events
+            if event.evacuation_failed
+            or event.to_space_exhausted
+            or event.promotion_failed
+            or event.concurrent_mode_failure
+        ]
+    )
+    change_times, change_descriptions = _detected_changes(result, floor_time, wall_clock=wall_clock)
     cycles = cycle_spans(result.side_records, wall_clock=wall_clock)
     restarts, restarts_missing = _restarts_shown(result, {event.segment for event in events})
     offset = events[0].timestamp.utcoffset() if events else None
@@ -540,12 +887,31 @@ def build_timeline_data(result: AnalysisResult) -> TimelineData:
             if not offset_values_list or event_offset != offset_values_list[-1]:
                 offset_times_list.append(event.pause_start.timestamp())
                 offset_values_list.append(event_offset)
+    config = result.summary.jvm_heap_config
+    max_gc_pause_seconds = (
+        config.max_gc_pause_millis / 1000.0
+        if config and config.max_gc_pause_millis is not None and config.max_gc_pause_millis > 0
+        else None
+    )
+    ihop_gb, ihop_label = _ihop_reference(result)
     return TimelineData(
         series=series,
         events=events,
         pause_starts=_array([event.pause_start.timestamp() for event in events]),
         pause_seconds=_array([event.pause_time_seconds for event in events]),
         full_gc_times=series["pause_Full"].x,
+        failure_times=failure_times,
+        failures_unavailable_reason=(
+            None if failure_times.size else "No evacuation, promotion or concurrent-mode failures"
+        ),
+        change_times=change_times,
+        change_descriptions=change_descriptions,
+        changes_unavailable_reason=(
+            None if change_times.size else "No pause regime change or floor step jump detected"
+        ),
+        safepoint_events=safepoint_events,
+        safepoint_times=sp_times,
+        safepoint_seconds=sp_seconds,
         cycle_starts=_array([start for start, _ in cycles]),
         cycle_ends=_array([end for _, end in cycles]),
         cycles_unavailable_reason=None if cycles else "This log records no concurrent cycles",
@@ -559,6 +925,11 @@ def build_timeline_data(result: AnalysisResult) -> TimelineData:
         utc_offset_seconds=offset.total_seconds() if offset is not None else 0.0,
         start=run_spans[0][0] if run_spans else 0.0,
         end=run_spans[-1][1] if run_spans else 0.0,
+        metaspace_unit=metaspace_unit,
+        pause_warning_seconds=result.summary.thresholds.longest_pause_warning_seconds,
+        max_gc_pause_seconds=max_gc_pause_seconds,
+        ihop_gb=ihop_gb,
+        ihop_label=ihop_label,
         offset_times=_array(offset_times_list),
         offset_values=_array(offset_values_list),
     )

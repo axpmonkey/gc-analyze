@@ -185,6 +185,7 @@ def pause_stats(values: list[float]) -> PauseStats:
         median=percentile_sorted(ordered, 50),
         p95=percentile_sorted(ordered, 95),
         p99=percentile_sorted(ordered, 99),
+        p999=percentile_sorted(ordered, 99.9),
         maximum=ordered[-1],
     )
 
@@ -1553,6 +1554,7 @@ def worst_pause_share(
 PAUSE_SHARE_WINDOWS_SECONDS: tuple[float, ...] = (60.0, 300.0, 900.0)
 # Below this many pauses a P99 is the maximum under another name
 MIN_PAUSES_FOR_P99 = 100
+MIN_PAUSES_FOR_P999 = 1000
 # Timeline slice lengths; the shortest one that keeps the table within TIMELINE_MAX_ROWS is used
 TIMELINE_BUCKET_SECONDS: tuple[float, ...] = (60.0, 300.0, 900.0, 3600.0, 10800.0, 21600.0, 86400.0)
 TIMELINE_MAX_ROWS = 48
@@ -1644,6 +1646,25 @@ MIN_JUDGED_REAL_SECONDS = 0.1
 HIGH_SYS_SHARE_OF_USER = 0.2
 OFF_CPU_REAL_FACTOR = 1.5
 SLOW_SAFEPOINT_STOPPING_SECONDS = 1.0
+
+
+def cpu_parallelism(user: float | None, sys: float | None, real: float | None) -> float | None:
+    """Effective CPU parallelism ``(user + sys) / real`` when all three times are logged."""
+    if user is None or sys is None or real is None or real <= 0:
+        return None
+    return (user + sys) / real
+
+
+def classify_cpu_stall(user: float | None, sys: float | None, real: float | None) -> list[str]:
+    """Identify kernel-heavy or off-CPU pause anomalies using the same rules as CpuStats."""
+    if user is None or sys is None or real is None or real < MIN_JUDGED_REAL_SECONDS:
+        return []
+    flags: list[str] = []
+    if sys > HIGH_SYS_SHARE_OF_USER * user:
+        flags.append("high sys")
+    if real > OFF_CPU_REAL_FACTOR * (user + sys):
+        flags.append("off-CPU")
+    return flags
 
 
 def compute_cpu_stats(events: list[GCEvent]) -> CpuStats | None:
@@ -1859,35 +1880,16 @@ NON_GC_SAFEPOINT_OPERATIONS = frozenset(
 MAYBE_GC_SAFEPOINT_OPERATIONS = frozenset({"HeapDumper", "GC_HeapInspection"})
 
 
-def compute_safepoint_stats(
+def classify_safepoints(
     records: list[SideRecord],
     events: list[GCEvent] | None = None,
-    thresholds: DiagnosticThresholds | None = None,
     *,
     empty_window_covered: bool = False,
-) -> SafepointStats | None:
-    """Keep the logged elapsed and phase times, and classify independently of thresholds."""
+) -> tuple[int, list[SideRecord], int]:
+    """Split safepoint records into ``(gc_count, non_gc_records, unmatched_count)``."""
     stops = [record for record in records if record.kind == "safepoint"]
     if not stops:
-        return None
-    longest = max(stops, key=lambda record: record.seconds)
-    reaching = [record.stopping_seconds for record in stops if record.stopping_seconds is not None]
-    at = [
-        record.at_safepoint_seconds for record in stops if record.at_safepoint_seconds is not None
-    ]
-    slowest = max(stops, key=lambda record: record.stopping_seconds or 0.0)
-    stats = SafepointStats(
-        count=len(stops),
-        total_stopped_seconds=sum(record.seconds for record in stops),
-        longest_stopped_seconds=longest.seconds,
-        longest_stopped_when=longest.when,
-        total_reaching_seconds=sum(reaching) if reaching else None,
-        total_at_safepoint_seconds=sum(at) if at else None,
-        slow_to_stop_count=sum(seconds >= SLOW_SAFEPOINT_STOPPING_SECONDS for seconds in reaching),
-        longest_stopping_seconds=slowest.stopping_seconds or 0.0,
-        longest_stopping_when=slowest.when if slowest.stopping_seconds else "",
-    )
-
+        return 0, [], 0
     events = events or []
     segments = {event.segment for event in events}
     default_segment = next(iter(segments)) if len(segments) == 1 else None
@@ -1911,13 +1913,15 @@ def compute_safepoint_stats(
         merged = merge_intervals(sorted(intervals))
         lookups[key] = ([start for start, _ in merged], [end for _, end in merged])
 
+    gc_count = 0
+    unmatched_count = 0
     non_gc: list[SideRecord] = []
     for record in stops:
         if record.operation in NON_GC_SAFEPOINT_OPERATIONS:
             non_gc.append(record)
             continue
         if record.operation in GC_SAFEPOINT_OPERATIONS:
-            stats.gc_count += 1
+            gc_count += 1
             continue
         segment = record.segment if record.segment is not None else default_segment
         placed = False
@@ -1937,7 +1941,7 @@ def compute_safepoint_stats(
                 )
                 break
         if matched:
-            stats.gc_count += 1
+            gc_count += 1
         elif (
             placed
             or record.operation in MAYBE_GC_SAFEPOINT_OPERATIONS
@@ -1950,7 +1954,43 @@ def compute_safepoint_stats(
             # (covers Java 8, JDK 9-12 without operation names, and uncatalogued VM ops).
             non_gc.append(record)
         else:
-            stats.unmatched_count += 1
+            unmatched_count += 1
+    return gc_count, non_gc, unmatched_count
+
+
+def compute_safepoint_stats(
+    records: list[SideRecord],
+    events: list[GCEvent] | None = None,
+    thresholds: DiagnosticThresholds | None = None,
+    *,
+    empty_window_covered: bool = False,
+) -> SafepointStats | None:
+    """Keep the logged elapsed and phase times, and classify independently of thresholds."""
+    stops = [record for record in records if record.kind == "safepoint"]
+    if not stops:
+        return None
+    longest = max(stops, key=lambda record: record.seconds)
+    reaching = [record.stopping_seconds for record in stops if record.stopping_seconds is not None]
+    at = [
+        record.at_safepoint_seconds for record in stops if record.at_safepoint_seconds is not None
+    ]
+    slowest = max(stops, key=lambda record: record.stopping_seconds or 0.0)
+    gc_count, non_gc, unmatched_count = classify_safepoints(
+        stops, events, empty_window_covered=empty_window_covered
+    )
+    stats = SafepointStats(
+        count=len(stops),
+        total_stopped_seconds=sum(record.seconds for record in stops),
+        longest_stopped_seconds=longest.seconds,
+        longest_stopped_when=longest.when,
+        total_reaching_seconds=sum(reaching) if reaching else None,
+        total_at_safepoint_seconds=sum(at) if at else None,
+        slow_to_stop_count=sum(seconds >= SLOW_SAFEPOINT_STOPPING_SECONDS for seconds in reaching),
+        longest_stopping_seconds=slowest.stopping_seconds or 0.0,
+        longest_stopping_when=slowest.when if slowest.stopping_seconds else "",
+        gc_count=gc_count,
+        unmatched_count=unmatched_count,
+    )
     stats.non_gc_count = None if stats.unmatched_count == len(stops) else len(non_gc)
     stats.non_gc_total_seconds = sum(record.seconds for record in non_gc)
     if non_gc:
@@ -2723,6 +2763,14 @@ def build_comprehensive_summary(
     )
     if is_g1 and alloc_basis == "whole heap":
         alloc_basis = "whole heap; estimates net growth including humongous allocations"
+    promotion_to_allocation_pct: float | None = None
+    if (
+        promotion_rate_mb_sec is not None
+        and alloc_rate is not None
+        and alloc_rate > 0
+        and promotion_rate_mb_sec <= alloc_rate
+    ):
+        promotion_to_allocation_pct = promotion_rate_mb_sec / alloc_rate * 100
 
     # Early / middle / late
     period_stats: dict[str, PeriodStatistics] = {}
@@ -2891,6 +2939,7 @@ def build_comprehensive_summary(
         promotion_rate_mb_sec=promotion_rate_mb_sec,
         allocation_rate_mb_sec=alloc_rate,
         allocation_basis=alloc_basis,
+        promotion_to_allocation_pct=promotion_to_allocation_pct,
         period_stats=period_stats,
         jvm_heap_config=jvm_heap_config,
         thresholds=thresholds,

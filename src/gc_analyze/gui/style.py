@@ -38,13 +38,21 @@ QToolButton:focus, QPushButton:focus, QComboBox:focus, QDoubleSpinBox:focus {{
   border-color: {accent}; }}
 QToolButton:disabled, QPushButton:disabled, QComboBox:disabled {{ color: {theme.muted_text};
   background: transparent; }}
+QPushButton:checked {{ background: {theme.selection}; border-color: {accent};
+  color: {theme.text}; font-weight: 600; }}
 #primary {{ background: {accent}; border-color: {accent}; color: #ffffff; font-weight: 600; }}
 #primary:hover, #primary:pressed {{ background: {theme.accent_strong};
   border-color: {theme.accent_strong}; }}
 
-QComboBox, QDoubleSpinBox {{ background: {theme.surface}; border: 1px solid {theme.border};
+QComboBox, QDoubleSpinBox, QLineEdit {{ background: {theme.surface};
+  border: 1px solid {theme.border};
   border-radius: {CONTROL_RADIUS}px; padding: 5px 12px; min-height: 18px;
   selection-background-color: {accent}; selection-color: #ffffff; }}
+QLineEdit:focus {{ border-color: {accent}; }}
+QPlainTextEdit {{ background: {theme.window}; color: {theme.text}; border: 1px solid {theme.border};
+  border-radius: {CONTROL_RADIUS}px; padding: 6px;
+  font-family: Menlo, Consolas, monospace; font-size: 12px; }}
+QDialog {{ background: {theme.window}; }}
 QComboBox {{ padding-right: 30px; }}
 QComboBox::drop-down {{ border: none; width: 26px; }}
 QComboBox::down-arrow {{ image: none; }}

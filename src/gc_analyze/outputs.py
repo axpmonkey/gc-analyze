@@ -8,7 +8,7 @@ cannot disagree.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 from pydantic import BaseModel
@@ -27,7 +27,7 @@ from .models import (
     Story,
 )
 from .pipeline import AnalysisResult
-from .report import ReportContext, Section, build_sections
+from .report import KpiCard, ReportContext, Section, build_kpi_cards, build_sections
 from .story import build_story
 
 REPORT_SCHEMA_VERSION = 3
@@ -89,6 +89,7 @@ class AnalysisReport:
     result: AnalysisResult
     findings: list[Finding]
     sections: list[Section]
+    kpi_cards: list[KpiCard] = field(default_factory=list[KpiCard])
 
     @property
     def exit_code(self) -> int:
@@ -132,7 +133,13 @@ class AnalysisReport:
 
     def html(self, *, hide_log_names: bool = False) -> str:
         """The full report with a timeline picture, as one self-contained web page."""
-        return render_html(self.result, self.findings, self.sections, hide_log_names=hide_log_names)
+        return render_html(
+            self.result,
+            self.findings,
+            self.sections,
+            kpi_cards=self.kpi_cards,
+            hide_log_names=hide_log_names,
+        )
 
 
 def build_report(result: AnalysisResult) -> AnalysisReport:
@@ -154,4 +161,9 @@ def build_report(result: AnalysisResult) -> AnalysisReport:
         inputs=[str(loaded.path) for loaded in result.files],
         findings=findings,
     )
-    return AnalysisReport(result=result, findings=findings, sections=build_sections(context))
+    return AnalysisReport(
+        result=result,
+        findings=findings,
+        sections=build_sections(context),
+        kpi_cards=build_kpi_cards(context),
+    )

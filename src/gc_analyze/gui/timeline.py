@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import math
 from functools import partial
 from typing import Any, override
 
@@ -18,9 +19,19 @@ from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QSplitter, QStyleOptionGraphicsItem, QVBoxLayout, QWidget
 
 from ..analysis import format_duration, format_size_kb, format_time, window_name
-from ..models import GCEvent
+from ..models import GCEvent, SideRecord
 from ..restarts import describe_restart
-from .choices import CYCLES_KEY, FULL_GC_KEY, PAUSE_SYMBOLS, RESTART_KEY, Theme
+from .choices import (
+    CHANGE_KEY,
+    CYCLES_KEY,
+    FAILURE_KEY,
+    FULL_GC_KEY,
+    PAUSE_SYMBOLS,
+    RESTART_KEY,
+    SAFEPOINT_KEY,
+    THRESHOLD_KEY,
+    Theme,
+)
 from .series import (
     FloatArray,
     Panel,
@@ -30,16 +41,27 @@ from .series import (
     paused_share,
     thin_scatter_points,
 )
+from .tables import event_flags
 
 PANEL_TITLES: dict[Panel, str] = {
     "heap": "Heap (GiB)",
     "spaces": "Spaces (GiB)",
+    "metaspace": "Metaspace (MiB)",
     "pauses": "Pause (s)",
+    "rates": "Rate (MiB/s)",
     "share": "% paused",
 }
-PANEL_HEIGHTS: dict[Panel, int] = {"heap": 5, "spaces": 4, "pauses": 4, "share": 2}
-LEFT_AXIS_WIDTH = 76
+PANEL_HEIGHTS: dict[Panel, int] = {
+    "heap": 5,
+    "spaces": 4,
+    "metaspace": 2,
+    "pauses": 4,
+    "rates": 3,
+    "share": 2,
+}
+LEFT_AXIS_WIDTH = 82
 HOVER_REACH_PIXELS = 6
+CLICK_REACH_PIXELS = 12
 NEIGHBORS_SHOWN = 15  # pauses on each side when jumping to one
 MIN_VISIBLE_SECONDS = 0.01
 # Log scale needs a floor: pauses logged as 0 cannot be placed on it
@@ -200,7 +222,9 @@ class Timeline(QWidget):
     """Stacked, linked plots of one ``TimelineData``."""
 
     pause_described = Signal(str)
+    pause_selected = Signal(object)  # GCEvent
     range_changed = Signal()
+    selection_changed = Signal(str)
 
     def __init__(self, theme: Theme, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -210,6 +234,10 @@ class Timeline(QWidget):
         self.items: dict[str, list[Any]] = {}
         self._line_items: dict[str, tuple[PlotSeries, Any]] = {}
         self._point_items: dict[str, tuple[PlotSeries, Any]] = {}
+        self._pause_threshold_lines: list[tuple[Any, float]] = []
+        self._regions: dict[Panel, Any] = {}
+        self._select_mode = False
+        self._syncing_region = False
         self.crosshairs: dict[Panel, Any] = {}
         self._shown: frozenset[str] = frozenset()
         self._log_pauses = False
@@ -228,13 +256,14 @@ class Timeline(QWidget):
         for plot in self.plots.values():
             plot.setParent(None)
             plot.deleteLater()
-        self.plots, self.items, self._line_items, self._point_items, self.crosshairs = (
-            {},
-            {},
-            {},
-            {},
-            {},
-        )
+        self.plots = {}
+        self.items = {}
+        self._line_items = {}
+        self._point_items = {}
+        self._pause_threshold_lines = []
+        self._regions = {}
+        self.crosshairs = {}
+        self._select_mode = False
         if data is None:
             return
         for panel in PANEL_TITLES:
@@ -243,10 +272,13 @@ class Timeline(QWidget):
             if series.unavailable_reason is None:
                 self.items[series.key] = [self._add_series(series)]
         self._add_marks(FULL_GC_KEY, data.full_gc_times, data.full_gc_times, 150)
+        self._add_marks(FAILURE_KEY, data.failure_times, data.failure_times, 180)
         self._add_marks(CYCLES_KEY, data.cycle_starts, data.cycle_ends, 55)
+        self._add_marks(CHANGE_KEY, data.change_times, data.change_times, 190)
         # The gap without log lines is shaded; the solid line is the start of the new run
         self._add_marks(RESTART_KEY, data.restart_gap_starts, data.restart_times, 45)
         self._add_marks(RESTART_KEY, data.restart_times, data.restart_times, 220)
+        self._add_threshold_lines(data)
         self._apply_visibility()
         self.set_log_pauses(self._log_pauses)
         self.reset_zoom()
@@ -283,7 +315,10 @@ class Timeline(QWidget):
             side.setTextPen(pg.mkPen(self.theme.muted_text))
             side.enableAutoSIPrefix(False)
         plot.getAxis("left").setWidth(LEFT_AXIS_WIDTH)
-        plot.setLabel("left", PANEL_TITLES[panel], color=self.theme.text)
+        title = (
+            f"Metaspace ({data.metaspace_unit})" if panel == "metaspace" else PANEL_TITLES[panel]
+        )
+        plot.setLabel("left", title, color=self.theme.text)
         view = plot.getViewBox()
         view.disableAutoRange()
         margin = max(1.0, (data.end - data.start) * 0.02)
@@ -295,10 +330,55 @@ class Timeline(QWidget):
         crosshair.setVisible(False)
         plot.addItem(crosshair, ignoreBounds=True)
         plot.scene().sigMouseMoved.connect(partial(self._mouse_moved, plot))
+        plot.scene().sigMouseClicked.connect(partial(self._mouse_clicked, plot))
         self._splitter.addWidget(plot)
         self._splitter.setStretchFactor(self._splitter.indexOf(plot), PANEL_HEIGHTS[panel])
         self.plots[panel] = plot
         self.crosshairs[panel] = crosshair
+
+    def _add_threshold_lines(self, data: TimelineData) -> None:
+        """Horizontal SLA / pause-target / IHOP lines controlled by ``THRESHOLD_KEY``."""
+        lines: list[Any] = []
+        if "pauses" in self.plots and data.pause_warning_seconds > 0:
+            warn_pen = pg.mkPen(self.theme.warning, width=1.2, style=Qt.PenStyle.DashLine)
+            warn_line = pg.InfiniteLine(
+                pos=data.pause_warning_seconds,
+                angle=0,
+                pen=warn_pen,
+                label=f"Warn {format_duration(data.pause_warning_seconds)}",
+                labelOpts={"position": 0.96, "color": self.theme.warning},
+            )
+            warn_line.setZValue(2)
+            self.plots["pauses"].addItem(warn_line, ignoreBounds=True)
+            lines.append(warn_line)
+            self._pause_threshold_lines.append((warn_line, data.pause_warning_seconds))
+        if "pauses" in self.plots and data.max_gc_pause_seconds is not None:
+            goal_pen = pg.mkPen(self.theme.muted_text, width=1.2, style=Qt.PenStyle.DotLine)
+            goal_line = pg.InfiniteLine(
+                pos=data.max_gc_pause_seconds,
+                angle=0,
+                pen=goal_pen,
+                label=f"Target {format_duration(data.max_gc_pause_seconds)}",
+                labelOpts={"position": 0.04, "color": self.theme.muted_text},
+            )
+            goal_line.setZValue(2)
+            self.plots["pauses"].addItem(goal_line, ignoreBounds=True)
+            lines.append(goal_line)
+            self._pause_threshold_lines.append((goal_line, data.max_gc_pause_seconds))
+        if "heap" in self.plots and data.ihop_gb is not None:
+            ihop_pen = pg.mkPen(self.theme.cycle, width=1.2, style=Qt.PenStyle.DashLine)
+            ihop_line = pg.InfiniteLine(
+                pos=data.ihop_gb,
+                angle=0,
+                pen=ihop_pen,
+                label=data.ihop_label,
+                labelOpts={"position": 0.96, "color": self.theme.cycle},
+            )
+            ihop_line.setZValue(2)
+            self.plots["heap"].addItem(ihop_line, ignoreBounds=True)
+            lines.append(ihop_line)
+        if lines:
+            self.items[THRESHOLD_KEY] = lines
 
     def _add_series(self, series: PlotSeries) -> Any:
         color = self.theme.series[series.key]
@@ -318,16 +398,18 @@ class Timeline(QWidget):
             dx, dy = thin_scatter_points(
                 series.x, y, keep_min=series.panel == "pauses" and self._log_pauses
             )
+            size = 11 if series.key == "pause_Full" else 8 if series.key == SAFEPOINT_KEY else 6
+            needs_pen = symbol in ("+", "x")
             item = pg.PlotDataItem(
                 dx,
                 dy,
                 pen=None,
                 symbol=symbol,
-                symbolSize=11 if series.key == "pause_Full" else 6,
+                symbolSize=size,
                 symbolBrush=pg.mkBrush(color),
-                symbolPen=pg.mkPen(color, width=1) if symbol == "+" else None,
+                symbolPen=pg.mkPen(color, width=1.4) if needs_pen else None,
             )
-            item.setZValue(10 if series.key == "pause_Full" else 5)
+            item.setZValue(10 if series.key == "pause_Full" else 6 if needs_pen else 5)
             self._point_items[series.key] = (series, item)
         else:
             dashed = series.key in ("heap_max", "floor_trend")
@@ -400,8 +482,73 @@ class Timeline(QWidget):
             window = self.visible_range()
             plot = self.plots["pauses"]
             plot.setLogMode(x=False, y=enabled)
+            for line, raw_seconds in self._pause_threshold_lines:
+                pos = math.log10(max(raw_seconds, LOG_FLOOR_SECONDS)) if enabled else raw_seconds
+                line.setPos(pos)
             plot.disableAutoRange()  # setLogMode switches it back on, which drops the zoom
             self.set_visible_range(*window)
+
+    # ---------------------------------------------------------------- range selection
+
+    def set_select_mode(self, enabled: bool) -> None:
+        """Show or hide a draggable time-range brush synced across all panels."""
+        self._select_mode = enabled
+        if not enabled or self.data is None:
+            for plot, region in self._regions.items():
+                self.plots[plot].removeItem(region)
+            self._regions.clear()
+            self.selection_changed.emit("")
+            self.range_changed.emit()
+            return
+        low, high = self.visible_range()
+        span = max(1.0, high - low)
+        start = max(self.data.start, low + span * 0.25)
+        end = min(self.data.end, low + span * 0.75)
+        if end <= start:
+            start, end = self.data.start, self.data.end
+        brush_color = QColor(self.theme.series["heap_used"])
+        brush_color.setAlpha(40)
+        pen = pg.mkPen(self.theme.series["heap_used"], width=1.5)
+        for panel, plot in self.plots.items():
+            region = pg.LinearRegionItem(
+                values=(start, end),
+                brush=pg.mkBrush(brush_color),
+                pen=pen,
+                bounds=(self.data.start, self.data.end),
+                swapMode="push",
+            )
+            region.setZValue(20)
+            region.sigRegionChanged.connect(partial(self._region_moved, panel))
+            plot.addItem(region, ignoreBounds=True)
+            self._regions[panel] = region
+        self._emit_selection_stats(start, end)
+        self.range_changed.emit()
+
+    def selected_range(self) -> tuple[float, float] | None:
+        """The brushed selection ``(low, high)``, or None when range selection is off."""
+        if not self._select_mode or not self._regions:
+            return None
+        region = next(iter(self._regions.values()))
+        low, high = region.getRegion()
+        return (float(low), float(high)) if high > low else None
+
+    def _region_moved(self, source_panel: Panel, region: Any) -> None:
+        if self._syncing_region:
+            return
+        self._syncing_region = True
+        try:
+            low, high = region.getRegion()
+            for panel, other in self._regions.items():
+                if panel != source_panel:
+                    other.setRegion((low, high))
+        finally:
+            self._syncing_region = False
+        self._emit_selection_stats(float(low), float(high))
+        self.range_changed.emit()
+
+    def _emit_selection_stats(self, low: float, high: float) -> None:
+        if self.data is not None:
+            self.selection_changed.emit(self.data.window_stats(low, high))
 
     # ---------------------------------------------------------------- zoom
 
@@ -426,7 +573,9 @@ class Timeline(QWidget):
         self.range_changed.emit()
 
     def zoomed_range(self) -> tuple[float, float] | None:
-        """The part of the log on screen, or None when all of it is."""
+        """The brushed range if active, else the zoomed viewport, or None when whole log."""
+        if chosen := self.selected_range():
+            return chosen
         if self.data is None:
             return None
         low, high = self.visible_range()
@@ -445,7 +594,7 @@ class Timeline(QWidget):
             self.set_visible_range(self.data.start - margin, self.data.end + margin)
 
     def show_pause(self, event: GCEvent) -> None:
-        """Zoom to ``event`` with its neighbors, and mark and describe it."""
+        """Zoom to ``event`` with its neighbors, mark, describe and select it."""
         if self.data is None:
             return
         starts, moment = self.data.pause_starts, event.pause_start.timestamp()
@@ -466,6 +615,20 @@ class Timeline(QWidget):
             crosshair.setPos(moment)
             crosshair.setVisible(True)
         self.pause_described.emit(self.describe_event(event))
+        self.pause_selected.emit(event)
+
+    def show_moment(self, moment: float) -> None:
+        """Jump to ``moment`` (epoch or uptime seconds); selects nearest pause if close."""
+        if self.data is None:
+            return
+        if found := self.data.longest_pause_near(moment, 2.0):
+            self.show_pause(self.data.events[found[0]])
+            return
+        span = max(30.0, (self.data.end - self.data.start) * 0.05)
+        self.set_visible_range(moment - span / 2, moment + span / 2)
+        for crosshair in self.crosshairs.values():
+            crosshair.setPos(moment)
+            crosshair.setVisible(True)
 
     def _refresh_lines(self, low: float, high: float) -> None:
         """Update visible line curves with NaN-safe, tail-preserving peak downsampling."""
@@ -536,7 +699,7 @@ class Timeline(QWidget):
         )
         return float(share[known].max())
 
-    # ---------------------------------------------------------------- hover
+    # ---------------------------------------------------------------- hover & click
 
     def _mouse_moved(self, plot: Any, position: QPointF) -> None:
         view = plot.getViewBox()
@@ -549,26 +712,62 @@ class Timeline(QWidget):
             pixel = float(view.viewPixelSize()[0])
             self.pause_described.emit(self.describe(moment, pixel * HOVER_REACH_PIXELS))
 
+    def _mouse_clicked(self, plot: Any, click: Any) -> None:
+        if self.data is None or click.button() != Qt.MouseButton.LeftButton:
+            return
+        pos = click.scenePos()
+        view = plot.getViewBox()
+        if not view.sceneBoundingRect().contains(pos):
+            return
+        moment = float(view.mapSceneToView(pos).x())
+        pixel = float(view.viewPixelSize()[0])
+        if found := self.data.longest_pause_near(moment, pixel * CLICK_REACH_PIXELS):
+            self.pause_selected.emit(self.data.events[found[0]])
+
     def describe(self, moment: float, tolerance_seconds: float) -> str:
-        """One line about the restart or the longest pause near ``moment``, if any."""
+        """One line about the restart, change, safepoint or longest pause near ``moment``."""
         if self.data is None:
             return ""
         if RESTART_KEY in self._shown and (
             restart := self.data.restart_near(moment, tolerance_seconds)
         ):
             return describe_restart(restart)
+        if CHANGE_KEY in self._shown and (
+            change := self.data.change_near(moment, tolerance_seconds)
+        ):
+            return change
+        if SAFEPOINT_KEY in self._shown and (
+            sp := self.data.safepoint_near(moment, tolerance_seconds)
+        ):
+            return self.describe_safepoint(sp)
         found = self.data.longest_pause_near(moment, tolerance_seconds)
         if found is None:
             return ""
         index, count = found
         text = self.describe_event(self.data.events[index])
         if count > 1:
-            text += f"  ·  longest of {count:,} pauses here, zoom in to separate them"
+            text += f"  ·  longest of {count:,} pauses here, click to inspect or zoom in"
+        else:
+            text += "  ·  click to inspect raw log"
         return text
 
     @staticmethod
+    def describe_safepoint(record: SideRecord) -> str:
+        """One line about a non-GC safepoint."""
+        op = record.operation or "non-GC safepoint"
+        parts = [
+            record.when or "safepoint",
+            f"Non-GC safepoint ({op})",
+            format_duration(record.seconds),
+        ]
+        if record.stopping_seconds is not None:
+            parts.append(f"time to stop {format_duration(record.stopping_seconds)}")
+        parts.append(f"line {record.line_number:,}")
+        return "  ·  ".join(parts)
+
+    @staticmethod
     def describe_event(event: GCEvent) -> str:
-        """One line: when, what, how long, what it did to the heap, where in the log."""
+        """One line: when, what, how long, what it did to the heap, flags, where in the log."""
         start = event.pause_start
         parts = [
             format_time(start, event.wall_clock, start.timestamp()),
@@ -581,6 +780,8 @@ class Timeline(QWidget):
                 format_size_kb(event.heap_after_kb),
             )
             parts.append(f"heap {before} → {after} of {format_size_kb(event.heap_total_kb)}")
+        if flags := event_flags(event):
+            parts.append("[" + ", ".join(flags) + "]")
         if event.line_number is not None:
             parts.append(f"line {event.line_number:,}")
         return "  ·  ".join(parts)

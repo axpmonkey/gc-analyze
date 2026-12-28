@@ -8,9 +8,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Literal
 
-from rich.console import Console
+from rich.columns import Columns
+from rich.console import Console, RenderableType
 from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
@@ -18,8 +20,12 @@ from rich.text import Text
 from rich.theme import Theme
 
 from .analysis import (
+    MIN_JUDGED_REAL_SECONDS,
     MIN_PAUSES_FOR_P99,
+    MIN_PAUSES_FOR_P999,
+    classify_cpu_stall,
     cleaned_floors,
+    cpu_parallelism,
     describe_floor_step,
     describe_time_to_capacity,
     describe_trend_numbers,
@@ -31,7 +37,7 @@ from .analysis import (
     window_name,
 )
 from .coverage import build_unparsed_warning
-from .findings import build_diagnosis, build_findings, report_status
+from .findings import Status, build_diagnosis, build_findings, report_status
 from .models import (
     GC_KINDS,
     CandidateCoverage,
@@ -64,6 +70,100 @@ console = Console(theme=GC_ANALYZE_THEME)
 
 type SectionKind = Literal["kv", "table", "text", "bullets", "findings"]
 type Style = Literal["", "info", "warning", "critical", "success", "header"]
+type TerminalView = Literal["triage", "all", "summary", "findings", "latency", "memory", "config"]
+
+STATUS_LABELS: dict[Status, str] = {
+    "ok": "✓ No warnings among assessed JVM signals",
+    "warning": "⚠ DEGRADED - INVESTIGATE",
+    "critical": "✖ CRITICAL - ACTION REQUIRED",
+}
+
+STATUS_PILL_TEXT: dict[Status, str] = {
+    "ok": "✓ No warnings",
+    "warning": "⚠ Warnings",
+    "critical": "✖ Critical",
+}
+
+BAR_BLOCKS = " ▏▎▍▌▋▊▉█"
+TRIAGE_SECTION_IDS: frozenset[str] = frozenset(
+    {
+        "header",
+        "unparsed",
+        "summary",
+        "story",
+        "actions",
+        "diagnosis",
+        "findings",
+        "pauses",
+        "impact",
+        "timeline",
+        "top_pauses",
+        "floor",
+        "comparison",
+        "segments",
+        "restarts",
+        "files",
+    }
+)
+SECTION_VIEW_GROUPS: dict[str, frozenset[str]] = {
+    "summary": frozenset({"header", "unparsed", "summary", "story", "actions", "diagnosis"}),
+    "findings": frozenset({"header", "unparsed", "story", "actions", "diagnosis", "findings"}),
+    "latency": frozenset(
+        {
+            "header",
+            "pauses",
+            "impact",
+            "violations",
+            "top_pauses",
+            "overhead",
+            "timeline",
+            "frequency",
+            "full_gc_causes",
+            "causes",
+            "cpu",
+            "safepoints",
+            "concurrent",
+        }
+    ),
+    "memory": frozenset(
+        {
+            "header",
+            "heap",
+            "floor",
+            "floors",
+            "old_gen",
+            "periods",
+            "allocation",
+            "g1",
+            "cms",
+            "metaspace",
+            "leak",
+        }
+    ),
+    "config": frozenset(
+        {
+            "header",
+            "environment",
+            "config",
+            "coverage",
+            "files",
+            "segments",
+            "restarts",
+            "window",
+            "notes",
+        }
+    ),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class KpiCard:
+    """One top-of-report headline metric shared across Terminal, HTML and GUI Overview."""
+
+    label: str
+    value: str
+    detail: str
+    style: Style = ""
 
 
 @dataclass
@@ -82,6 +182,12 @@ class Section:
     # One number per table row for ranking rows without reading their display text
     # (the timeline: share of the slice the application was paused)
     row_weights: list[float] = field(default_factory=list[float])
+    # Optional presentation hints for Rich terminal output (kept out of Markdown/JSON data)
+    numeric_columns: set[int] = field(default_factory=set[int])
+    row_styles: list[Style] = field(default_factory=list[Style])
+    bar_column: int | None = None
+    bar_values: list[float] = field(default_factory=list[float])
+    bar_scale: float = 100.0
     text: str = ""
     items: list[str] = field(default_factory=list[str])
     findings: list[Finding] = field(default_factory=list[Finding])
@@ -137,6 +243,203 @@ def sanitize_text(text: str) -> str:
     for marker in ("⚠️ ", "⚠ ", "🔴 ", "🟠 ", "🟡 ", "🟢 ", "⚪ ", "✅ ", "✖ ", "✓ "):
         text = text.replace(marker, "")
     return text
+
+
+def format_status_pill(status: Status, confidence: str = "high") -> str:
+    """Compact honest status label; flags limited observation on an otherwise OK run."""
+    base = STATUS_PILL_TEXT[status]
+    if status == "ok" and confidence != "high":
+        return f"{base} ({confidence} confidence)"
+    return base
+
+
+def format_reference_entries(source: str) -> list[tuple[str, str | None]]:
+    """Parse ``'Title: https://...; ...'`` into ``(label, url)`` pairs for clean rendering."""
+    entries: list[tuple[str, str | None]] = []
+    for raw in source.split("; "):
+        part = raw.strip()
+        if not part:
+            continue
+        if ": https://" in part:
+            title, url = part.split(": https://", 1)
+            entries.append((title.strip(), f"https://{url.strip()}"))
+        elif part.startswith("https://"):
+            entries.append((part, part))
+        else:
+            entries.append((part, None))
+    return entries
+
+
+def unicode_bar(value: float, scale: float, width: int = 10) -> str:
+    """Horizontal Unicode bar for terminal tables (clamped cleanly to [0, scale])."""
+    if scale <= 0 or value <= 0:
+        return ""
+    clamped = min(max(value / scale, 0.0), 1.0)
+    eighths = round(clamped * width * 8)
+    full, rem = divmod(eighths, 8)
+    if full >= width:
+        return "█" * width
+    bar = "█" * full + (BAR_BLOCKS[rem] if rem else "")
+    return bar or "▏"
+
+
+def build_kpi_cards(ctx: ReportContext) -> list[KpiCard]:
+    """Top-of-report headline cards shared by Terminal, HTML and GUI Overview."""
+    summary = ctx.summary
+    findings = report_findings(ctx)
+    status = report_status(findings, ctx.coverage.unparsed_percentage)
+    status_style: Style = "success" if status == "ok" else status
+    limits_note = (
+        ", ".join(summary.observation_limits[:2])
+        if summary.observation_limits
+        else f"{summary.observation_confidence} confidence"
+    )
+    cards: list[KpiCard] = [
+        KpiCard(
+            label="Status",
+            value=format_status_pill(status, summary.observation_confidence),
+            detail=limits_note,
+            style=status_style,
+        )
+    ]
+
+    # Throughput & worst 5m pause share
+    worst_5m = next((w for w in summary.worst_pause_shares if w.window_seconds == 300.0), None)
+    if summary.overhead_measured:
+        tp_style: Style = ""
+        if summary.overhead_assessed:
+            if summary.gc_overhead_pct > summary.thresholds.gc_overhead_critical_percentage:
+                tp_style = "critical"
+            elif summary.gc_overhead_pct > summary.thresholds.gc_overhead_warning_percentage:
+                tp_style = "warning"
+        if worst_5m is not None:
+            if worst_5m.share_percentage > summary.thresholds.pause_share_critical_percentage:
+                tp_style = "critical"
+            elif (
+                worst_5m.share_percentage > summary.thresholds.pause_share_warning_percentage
+                and tp_style != "critical"
+            ):
+                tp_style = "warning"
+            tp_detail = f"Worst 5m: {worst_5m.share_percentage:.1f}% paused"
+        else:
+            span_text = format_duration(summary.runtime_seconds)
+            tp_detail = f"{summary.gc_overhead_pct:.2f}% paused ({span_text})"
+        cards.append(
+            KpiCard(
+                label="Throughput",
+                value=f"{summary.throughput_pct:.2f}%",
+                detail=tp_detail,
+                style=tp_style,
+            )
+        )
+    else:
+        cards.append(
+            KpiCard(
+                label="Pauses",
+                value=f"{summary.total_event_count:,}",
+                detail=format_duration(summary.runtime_seconds),
+            )
+        )
+
+    # Latency (P99 / Max + Full GC count)
+    if summary.total_event_count:
+        p99_text = (
+            f"P99 {format_seconds(summary.worst_p99_seconds)}"
+            if summary.worst_p99_count >= MIN_PAUSES_FOR_P99
+            else f"P95 {format_seconds(summary.overall_pauses.p95)}"
+        )
+        max_text = f"Max {format_seconds(summary.overall_pauses.maximum)}"
+        pause_style: Style = ""
+        if summary.overall_pauses.maximum >= summary.thresholds.longest_pause_critical_seconds or (
+            summary.worst_p99_count >= MIN_PAUSES_FOR_P99
+            and summary.worst_p99_seconds > summary.thresholds.pause_critical_seconds
+        ):
+            pause_style = "critical"
+        elif summary.overall_pauses.maximum >= summary.thresholds.longest_pause_warning_seconds or (
+            summary.worst_p99_count >= MIN_PAUSES_FOR_P99
+            and summary.worst_p99_seconds > summary.thresholds.pause_warning_seconds
+        ):
+            pause_style = "warning"
+        full_note = (
+            f"{summary.heap_full_gc_count} heap Full GC"
+            + ("s" if summary.heap_full_gc_count != 1 else "")
+            if summary.heap_full_gc_count
+            else (
+                f"{summary.full_gc_count} non-heap Full GC"
+                + ("s" if summary.full_gc_count != 1 else "")
+                if summary.full_gc_count
+                else f"{summary.total_event_count:,} pauses · 0 Full GCs"
+            )
+        )
+        cards.append(
+            KpiCard(
+                label="Latency",
+                value=f"{p99_text} · {max_text}",
+                detail=full_note,
+                style=pause_style,
+            )
+        )
+
+    # Live-set / Floor card
+    trend = summary.floor_trend
+    heap = summary.heap
+    cleaned = cleaned_floors(trend)
+    if cleaned:
+        latest_floor = cleaned[-1]
+        pct_text = (
+            f" ({latest_floor.pct_of_capacity:.0f}%)"
+            if latest_floor.pct_of_capacity is not None
+            else ""
+        )
+        floor_value = f"{format_kb(latest_floor.value_kb)}{pct_text}"
+        if trend.assessed and trend.slope_mb_per_hour is not None:
+            floor_detail = f"{format_mb_per_hour(trend.slope_mb_per_hour)} ({trend.pattern})"
+        elif trend.step_change is not None:
+            floor_detail = "Step increase detected"
+        else:
+            floor_detail = f"{len(cleaned)} post-GC floor{'s' if len(cleaned) != 1 else ''}"
+        floor_style: Style = ""
+        if (
+            latest_floor.pct_of_capacity is not None
+            and latest_floor.pct_of_capacity > summary.thresholds.heap_critical_percentage
+        ):
+            floor_style = "critical"
+        elif summary.leak.verdict in ("growing", "step_change", "full") or (
+            latest_floor.pct_of_capacity is not None
+            and latest_floor.pct_of_capacity > summary.thresholds.heap_warning_percentage
+        ):
+            floor_style = "warning"
+        cards.append(
+            KpiCard(
+                label="Post-GC Floor", value=floor_value, detail=floor_detail, style=floor_style
+            )
+        )
+    elif heap.events_with_heap_data:
+        basis = "max" if heap.max_heap_known else "committed"
+        pct = f" ({heap.peak_after_gc_pct:.0f}% {basis})" if not heap.exceeds_max_heap else ""
+        cards.append(
+            KpiCard(
+                label="Peak After GC",
+                value=f"{format_kb(heap.peak_after_gc_kb)}{pct}",
+                detail="No Full/Mixed floors to trend",
+            )
+        )
+
+    # Allocation & Promotion card (when available)
+    if summary.allocation_rate_mb_sec is not None:
+        alloc_value = f"{summary.allocation_rate_mb_sec:.1f} MiB/s"
+        if summary.promotion_rate_mb_sec is not None:
+            ratio = (
+                f" ({summary.promotion_to_allocation_pct:.1f}%)"
+                if summary.promotion_to_allocation_pct is not None
+                else ""
+            )
+            alloc_detail = f"Promoted {summary.promotion_rate_mb_sec:.1f} MiB/s{ratio}"
+        else:
+            alloc_detail = summary.allocation_basis or "estimated"
+        cards.append(KpiCard(label="Allocation", value=alloc_value, detail=alloc_detail))
+
+    return cards
 
 
 # ============================================================
@@ -539,6 +842,7 @@ def build_heap_rows(summary: GCSummary) -> list[tuple[str, str]]:
 
 def build_pause_distribution_table(summary: GCSummary) -> tuple[list[str], list[list[str]]]:
     """Pause distribution by kind."""
+    show_p999 = summary.overall_pauses.count >= MIN_PAUSES_FOR_P999
     headers = [
         "GC Type",
         "Count",
@@ -547,6 +851,7 @@ def build_pause_distribution_table(summary: GCSummary) -> tuple[list[str], list[
         "Median",
         "P95",
         "P99",
+        *(["P99.9"] if show_p999 else []),
         "Maximum",
     ]
 
@@ -560,6 +865,11 @@ def build_pause_distribution_table(summary: GCSummary) -> tuple[list[str], list[
             format_seconds(stats.median),
             format_seconds(stats.p95),
             format_seconds(stats.p99) if stats.count >= MIN_PAUSES_FOR_P99 else "n/a",
+            *(
+                [format_seconds(stats.p999) if stats.count >= MIN_PAUSES_FOR_P999 else "n/a"]
+                if show_p999
+                else []
+            ),
             format_seconds(stats.maximum),
         ]
 
@@ -587,12 +897,15 @@ def pause_moment_text(moment: PauseMoment) -> str:
     return format_time(moment.timestamp, moment.wall_clock, moment.uptime_seconds)
 
 
-def build_top_pauses_table(summary: GCSummary) -> tuple[list[str], list[list[str]]]:
+def build_top_pauses_table(
+    summary: GCSummary, *, multiple_files: bool = False
+) -> tuple[list[str], list[list[str]]]:
     """Longest pauses with time, kind, cause and heap (``GCSummary.top_pauses``)."""
     time_header = {
         "end": "Time (pause end)",
         "start": "Time (pause start)",
     }.get(summary.pause_stamps or "", "Time (as logged)")
+    has_lines = any(pause.line_number is not None for pause in summary.top_pauses)
     headers = [
         time_header,
         "Pause",
@@ -603,6 +916,8 @@ def build_top_pauses_table(summary: GCSummary) -> tuple[list[str], list[list[str
     ]
     if summary.cpu_times_logged:
         headers.append("CPU user / sys / real (s)")
+    if has_lines:
+        headers.append("Log")
     rows: list[list[str]] = []
     for pause in summary.top_pauses:
         heap_text = (
@@ -624,14 +939,38 @@ def build_top_pauses_table(summary: GCSummary) -> tuple[list[str], list[list[str
             old_text,
         ]
         if summary.cpu_times_logged:
-            row.append(
-                f"{pause.cpu_user_seconds:.2f} / {pause.cpu_sys_seconds:.2f} / "
-                f"{pause.cpu_real_seconds:.2f}"
-                if pause.cpu_user_seconds is not None
+            if (
+                pause.cpu_user_seconds is not None
                 and pause.cpu_sys_seconds is not None
                 and pause.cpu_real_seconds is not None
-                else "—"
-            )
+            ):
+                cpu_text = (
+                    f"{pause.cpu_user_seconds:.2f} / {pause.cpu_sys_seconds:.2f} / "
+                    f"{pause.cpu_real_seconds:.2f}"
+                )
+                if pause.cpu_real_seconds >= MIN_JUDGED_REAL_SECONDS:
+                    ratio = cpu_parallelism(
+                        pause.cpu_user_seconds, pause.cpu_sys_seconds, pause.cpu_real_seconds
+                    )
+                    stalls = classify_cpu_stall(
+                        pause.cpu_user_seconds, pause.cpu_sys_seconds, pause.cpu_real_seconds
+                    )
+                    tags: list[str] = []
+                    if ratio is not None:
+                        tags.append(f"{ratio:.1f}x")
+                    tags.extend(f"⚠ {flag}" for flag in stalls)
+                    if tags:
+                        cpu_text += f" ({', '.join(tags)})"
+                row.append(cpu_text)
+            else:
+                row.append("—")
+        if has_lines:
+            if pause.line_number is None:
+                row.append("—")
+            elif multiple_files and pause.source_file:
+                row.append(f"{Path(pause.source_file).name}:L{pause.line_number}")
+            else:
+                row.append(f"L{pause.line_number}")
         rows.append(row)
     return headers, rows
 
@@ -871,6 +1210,13 @@ def build_allocation_rows(summary: GCSummary) -> list[tuple[str, str]]:
                 promoted,
             )
         )
+        if summary.promotion_to_allocation_pct is not None:
+            rows.append(
+                (
+                    "Promotion share of estimated allocation",
+                    f"{summary.promotion_to_allocation_pct:.1f}%",
+                )
+            )
     return rows
 
 
@@ -1333,7 +1679,7 @@ def describe_data_quality(coverage: CandidateCoverage) -> str:
     return text
 
 
-def build_summary_rows(ctx: ReportContext) -> list[tuple[str, str]]:
+def build_summary_rows(ctx: ReportContext, *, has_story: bool = False) -> list[tuple[str, str]]:
     """The one summary of the run: status, window, pauses, heap, live set, data quality."""
     summary = ctx.summary
     heap = summary.heap
@@ -1346,13 +1692,14 @@ def build_summary_rows(ctx: ReportContext) -> list[tuple[str, str]]:
         ("Observation confidence", f"{confidence} ({limits})" if limits else confidence),
         ("Retention assessment", describe_leak_risk(summary)),
     ]
-    if findings:
-        primary = findings[0]
-        rows.append(("Primary observation", primary.title))
-        if primary.action:
-            rows.append(("Next action", primary.action.split(". ")[0]))
-    elif limits:
-        rows.append(("Next action", "Collect a longer complete log under representative load."))
+    if not has_story:
+        if findings:
+            primary = findings[0]
+            rows.append(("Primary observation", primary.title))
+            if primary.action:
+                rows.append(("Next action", primary.action.split(". ")[0]))
+        elif limits:
+            rows.append(("Next action", "Collect a longer complete log under representative load."))
     policy = summary.thresholds
     rows.append(
         (
@@ -1441,6 +1788,8 @@ def build_summary_rows(ctx: ReportContext) -> list[tuple[str, str]]:
         )
     if clustering := describe_pause_clustering(summary.pause_clustering):
         rows.append(("Longest pauses", clustering))
+    if heap.max_heap_known and heap.max_heap_kb and len(summary.max_heap_by_segment) <= 1:
+        rows.append(("Max heap", f"{format_kb(heap.max_heap_kb)} (from {heap.max_heap_source})"))
     rows.append(
         (
             "Heap after GC (peak, any Young/Mixed/Full)",
@@ -1520,11 +1869,8 @@ def determine_overall_status(
 ) -> tuple[str, Style]:
     """Overall status text and style: worst severity among findings and parse completeness."""
     status = report_status(findings, unparsed_percentage)
-    if status == "critical":
-        return "✖ CRITICAL - ACTION REQUIRED", "critical"
-    if status == "warning":
-        return "⚠ DEGRADED - INVESTIGATE", "warning"
-    return "✓ No warnings among assessed JVM signals", "success"
+    style: Style = "success" if status == "ok" else status
+    return STATUS_LABELS[status], style
 
 
 # ============================================================
@@ -1565,16 +1911,16 @@ def build_sections(ctx: ReportContext) -> list[Section]:
     # Lead with the decision and evidence limits, then give ranked findings.
     findings = report_findings(ctx)
     status_style = determine_overall_status(findings, ctx.coverage.unparsed_percentage)[1]
+    story = build_story(s, findings, ctx.events)
     out.append(
         Section(
             id="summary",
             title="Summary",
             kind="kv",
-            rows=build_summary_rows(ctx),
+            rows=build_summary_rows(ctx, has_story=story is not None),
             style=status_style,
         )
     )
-    story = build_story(s, findings, ctx.events)
     if story is not None:
         numbered = [f"{number}. {step}" for number, step in enumerate(story.steps, start=1)]
         out.append(
@@ -1612,6 +1958,21 @@ def build_sections(ctx: ReportContext) -> list[Section]:
             build_timeline_table(s),
         )
         timeline.row_weights = [bucket.paused_percentage for bucket in s.timeline]
+        timeline.numeric_columns = {1, 2, 3, 4, 5}
+        timeline.bar_column = 2
+        timeline.bar_values = [bucket.paused_percentage for bucket in s.timeline]
+        timeline.bar_scale = max(10.0, max(timeline.bar_values, default=0.0))
+        timeline.row_styles = [
+            "critical"
+            if bucket.paused_percentage > s.thresholds.pause_share_critical_percentage
+            or bucket.longest_pause_seconds >= s.thresholds.longest_pause_critical_seconds
+            else "warning"
+            if bucket.paused_percentage > s.thresholds.pause_share_warning_percentage
+            or bucket.longest_pause_seconds >= s.thresholds.longest_pause_warning_seconds
+            or bucket.full_gc_count > 0
+            else ""
+            for bucket in s.timeline
+        ]
         out.append(timeline)
     if ctx.comparison is not None:
         out.append(
@@ -1692,38 +2053,69 @@ def build_sections(ctx: ReportContext) -> list[Section]:
         )
     out.append(_kv("frequency", "GC Frequency", build_frequency_rows(s)))
     if s.full_gc_causes:
-        out.append(_table("full_gc_causes", "Full GC Causes", build_full_gc_cause_table(s)))
-    out.append(_table("causes", "Pause Causes by Kind", build_cause_rows(s)))
+        full_causes = _table("full_gc_causes", "Full GC Causes", build_full_gc_cause_table(s))
+        full_causes.numeric_columns = {2, 3, 4}
+        out.append(full_causes)
+    causes_table = _table("causes", "Pause Causes by Kind", build_cause_rows(s))
+    causes_table.numeric_columns = {2}
+    out.append(causes_table)
     out.append(_kv("overhead", "GC Pause Time and Share", build_overhead_rows(s)))
     out.append(_kv("heap", "Heap Utilization", build_heap_rows(s)))
-    out.append(_table("pauses", "Pause Time Analysis", build_pause_distribution_table(s)))
+    pauses_table = _table("pauses", "Pause Time Analysis", build_pause_distribution_table(s))
+    pauses_table.numeric_columns = set(range(1, len(pauses_table.headers)))
+    out.append(pauses_table)
     if s.pause_bands:
-        out.append(
-            _table(
-                "impact",
-                "Pause impact by full duration (lower bound included)",
-                (
-                    ["From", "Below", "Count", "Share", "Time paused"],
+        total_band_seconds = sum(band.total_seconds for band in s.pause_bands)
+        impact_section = _table(
+            "impact",
+            "Pause impact by full duration (lower bound included)",
+            (
+                ["From", "Below", "Count", "Share", "Time paused", "% of time"],
+                [
                     [
-                        [
-                            format_seconds(band.lower_seconds),
-                            format_seconds(band.upper_seconds)
-                            if band.upper_seconds is not None
-                            else "∞",
-                            str(band.count),
-                            f"{band.percentage:.2f}%",
-                            format_seconds(band.total_seconds),
-                        ]
-                        for band in s.pause_bands
-                    ],
-                ),
-            )
+                        format_seconds(band.lower_seconds),
+                        format_seconds(band.upper_seconds)
+                        if band.upper_seconds is not None
+                        else "∞",
+                        str(band.count),
+                        f"{band.percentage:.2f}%",
+                        format_seconds(band.total_seconds),
+                        f"{band.total_seconds / total_band_seconds * 100:.1f}%"
+                        if total_band_seconds > 0
+                        else "0.0%",
+                    ]
+                    for band in s.pause_bands
+                ],
+            ),
         )
+        impact_section.numeric_columns = {0, 1, 2, 3, 4, 5}
+        impact_section.bar_column = 5
+        impact_section.bar_values = [
+            band.total_seconds / total_band_seconds * 100 if total_band_seconds > 0 else 0.0
+            for band in s.pause_bands
+        ]
+        impact_section.bar_scale = 100.0
+        out.append(impact_section)
     if violations := build_pause_violation_rows(s):
         out.append(_kv("violations", "Pause Threshold Violations", violations))
     if s.top_pauses:
-        top = build_top_pauses_table(s)
-        out.append(_table("top_pauses", f"Top {len(top[1])} Longest Pauses", top))
+        top = build_top_pauses_table(s, multiple_files=len(ctx.file_coverages) > 1)
+        top_section = _table("top_pauses", f"Top {len(top[1])} Longest Pauses", top)
+        top_section.numeric_columns = {1, 4}
+        top_section.row_styles = [
+            "critical"
+            if pause.pause_seconds >= s.thresholds.longest_pause_critical_seconds
+            else "warning"
+            if pause.pause_seconds >= s.thresholds.longest_pause_warning_seconds
+            or bool(
+                classify_cpu_stall(
+                    pause.cpu_user_seconds, pause.cpu_sys_seconds, pause.cpu_real_seconds
+                )
+            )
+            else ""
+            for pause in s.top_pauses
+        ]
+        out.append(top_section)
 
     out.append(_kv("floor", "Post-GC Occupancy Trend", build_floor_rows(s)))
     if s.floor_trend.floors:
@@ -1811,6 +2203,37 @@ def finding_lines(finding: Finding) -> list[tuple[str, str]]:
     return lines
 
 
+def select_terminal_sections(
+    sections: list[Section], *, full: bool = False, view: TerminalView = "triage"
+) -> tuple[list[Section], int]:
+    """Filter sections for terminal display; returns ``(shown_sections, omitted_count)``."""
+    if full or view == "all":
+        return sections, 0
+    allowed = TRIAGE_SECTION_IDS if view == "triage" else SECTION_VIEW_GROUPS[view]
+    shown = [section for section in sections if section.id in allowed]
+    return shown, len(sections) - len(shown)
+
+
+def _rich_kpi_strip(cards: list[KpiCard]) -> Columns:
+    """Compact horizontal KPI cards at the top of the terminal report."""
+    panels: list[RenderableType] = []
+    for card in cards:
+        body = Text()
+        body.append(card.value, style=card.style or "bold white")
+        if card.detail:
+            body.append("\n")
+            body.append(card.detail, style="label")
+        panels.append(
+            Panel(
+                body,
+                title=f"[label]{escape(card.label)}[/label]",
+                border_style=_BORDER[card.style] if card.style else "dim",
+                padding=(0, 1),
+            )
+        )
+    return Columns(panels, equal=True, expand=True)
+
+
 def _rich_section(section: Section) -> Panel | Table:
     if section.kind == "kv":
         table = Table(title=section.title, show_header=False, box=None, padding=(0, 2))
@@ -1824,9 +2247,33 @@ def _rich_section(section: Section) -> Panel | Table:
         table = Table(title=section.title, show_header=True, header_style="header")
         for index, header in enumerate(section.headers):
             # fold, never "…": a cut-off time or cause is worse than a tall row
-            table.add_column(header, style="info" if index == 0 else "metric", overflow="fold")
-        for row in section.table_rows:
-            table.add_row(*(escape(cell) for cell in row))
+            justify: Literal["left", "right"] = (
+                "right" if index in section.numeric_columns else "left"
+            )
+            table.add_column(
+                header,
+                style="info" if index == 0 else "metric",
+                justify=justify,
+                overflow="fold",
+            )
+        has_bars = section.bar_column is not None and len(section.bar_values) == len(
+            section.table_rows
+        )
+        for row_index, row in enumerate(section.table_rows):
+            row_style = (
+                section.row_styles[row_index]
+                if row_index < len(section.row_styles) and section.row_styles[row_index]
+                else None
+            )
+            cells: list[str] = []
+            for col_index, cell in enumerate(row):
+                rendered = escape(cell)
+                if has_bars and col_index == section.bar_column:
+                    bar = unicode_bar(section.bar_values[row_index], section.bar_scale, width=8)
+                    if bar:
+                        rendered = f"{rendered} {bar}"
+                cells.append(rendered)
+            table.add_row(*cells, style=row_style)
         return table
     if section.kind == "bullets":
         text = Text()
@@ -1850,7 +2297,16 @@ def _rich_section(section: Section) -> Panel | Table:
             text.append(f"{number}. [{finding.severity.upper()}] {finding.title}\n", style=style)
             for label, value in finding_lines(finding):
                 text.append(f"   {label}: ", style="label")
-                text.append(f"{value}\n", style="metric")
+                if label == "Reference":
+                    entries = format_reference_entries(value)
+                    for ref_idx, (ref_title, ref_url) in enumerate(entries):
+                        if ref_idx:
+                            text.append(" · ", style="label")
+                        ref_style = f"link {ref_url} info" if ref_url else "info"
+                        text.append(ref_title, style=ref_style)
+                    text.append("\n")
+                else:
+                    text.append(f"{value}\n", style="metric")
             if number < len(section.findings):
                 text.append("\n")
         return Panel(text, title=section.title, border_style=_BORDER[section.style])
@@ -1863,12 +2319,36 @@ def _rich_section(section: Section) -> Panel | Table:
     )
 
 
-def render_rich(sections: list[Section], target: Console | None = None) -> None:
+def render_rich(
+    sections: list[Section],
+    target: Console | None = None,
+    *,
+    kpi_cards: list[KpiCard] | None = None,
+    full: bool = True,
+    view: TerminalView = "all",
+    data_limits: list[str] | None = None,
+) -> None:
     """Print the report to the terminal."""
     out = target or console
+    shown, omitted = select_terminal_sections(sections, full=full, view=view)
     out.print()
-    for section in sections:
+    for section in shown:
         out.print(_rich_section(section))
+        if section.id == "header" and kpi_cards:
+            out.print(_rich_kpi_strip(kpi_cards))
+            if data_limits:
+                out.print(
+                    Text(f"Data limits: {', '.join(data_limits)}", style="label"),
+                )
+        out.print()
+    if omitted > 0:
+        out.print(
+            Text(
+                f"Showing {view} view ({len(shown)} of {len(sections)} sections). "
+                "Pass --full for all details, or --section latency|memory|findings|config|summary.",
+                style="label",
+            )
+        )
         out.print()
 
 

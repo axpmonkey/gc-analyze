@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from .report import Section, finding_lines, sanitize_text
+from .report import Section, finding_lines, format_reference_entries, sanitize_text
 
 # --brief: what goes into a case file, in this order
 BRIEF_SECTION_IDS: tuple[str, ...] = (
@@ -122,9 +122,15 @@ def _render_section(section: Section) -> str:
         parts = [f"## {title}\n\n"]
         for number, finding in enumerate(section.findings, 1):
             parts.append(f"### {number}. [{finding.severity.upper()}] {_inline(finding.title)}\n\n")
-            parts += [
-                f"- **{label}:** {_inline(value)}\n" for label, value in finding_lines(finding)
-            ]
+            for label, value in finding_lines(finding):
+                if label == "Reference":
+                    formatted = "; ".join(
+                        f"[{_inline(ref_title)}]({ref_url})" if ref_url else _inline(ref_title)
+                        for ref_title, ref_url in format_reference_entries(value)
+                    )
+                    parts.append(f"- **{label}:** {formatted}\n")
+                else:
+                    parts.append(f"- **{label}:** {_inline(value)}\n")
             parts.append("\n")
         return "".join(parts)
     body = sanitize_text(section.text).replace("\n", "  \n")

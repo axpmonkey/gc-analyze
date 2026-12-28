@@ -502,6 +502,7 @@ class PauseStats(BaseModel):
     median: float = 0.0
     p95: float = 0.0
     p99: float = 0.0
+    p999: float = 0.0
     maximum: float = 0.0
 
 
@@ -1065,6 +1066,7 @@ class GCSummary(BaseModel):
     promotion_rate_mb_sec: float | None = None
     allocation_rate_mb_sec: float | None = None
     allocation_basis: str | None = None  # "young generation" or "whole heap"
+    promotion_to_allocation_pct: float | None = None
     # G1 evacuation failures after JVM start-up (the ones that count against steady state)
     evacuation_failures_after_warmup: int = 0
 

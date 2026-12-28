@@ -15,19 +15,22 @@ from pathlib import Path
 
 from . import __version__
 from .chart import chart_unavailable_reason, kind_class, mark, timeline_svg
-from .findings import Status, report_status
+from .findings import report_status
 from .gui.choices import DARK, LIGHT, Theme
 from .markdown import evenly_spaced_rows
 from .models import GC_KINDS, Finding
 from .pipeline import AnalysisResult
-from .report import Section, finding_lines
+from .report import (
+    STATUS_LABELS,
+    KpiCard,
+    Section,
+    finding_lines,
+    format_reference_entries,
+    format_status_pill,
+)
 
 MAX_TABLE_ROWS = 200
-STATUS_TEXT: dict[Status, str] = {
-    "ok": "✓ No problems found",
-    "warning": "⚠ Warnings",
-    "critical": "✖ Critical",
-}
+STATUS_TEXT = STATUS_LABELS
 SEVERITY_TEXT = {"info": "Info", "warning": "⚠ Warning", "critical": "✖ Critical"}
 WEB_ADDRESS = re.compile(r"https://[^\s;<>\"']+[^\s;<>\"'.,)]")
 
@@ -72,8 +75,18 @@ code { font: inherit; white-space: nowrap; }
   border-radius: 999px; background: var(--soft); }
 .status.warning { background: var(--warning-soft); }
 .status.critical { background: var(--critical-soft); }
-.finding { border: 1px solid var(--line); border-radius: 10px; padding: .8rem 1rem;
-  margin: .8rem 0; }
+.kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: .65rem; margin: 1rem 0 0; }
+.kpi-card { background: var(--window); border: 1px solid var(--line); border-radius: 10px;
+  padding: .65rem .8rem; }
+.kpi-card.is-warning { border-color: var(--warning); }
+.kpi-card.is-critical { border-color: var(--critical); }
+.kpi-label { font-size: .78rem; color: var(--muted); text-transform: uppercase;
+  letter-spacing: .04em; }
+.kpi-value { font-size: 1.05rem; font-weight: 600; margin: .15rem 0; }
+.kpi-detail { font-size: .82rem; color: var(--muted); }
+.finding { border: 1px solid var(--line); border-left-width: 4px; border-radius: 10px;
+  padding: .8rem 1rem; margin: .8rem 0; }
 .is-warning { border-color: var(--warning); }
 .is-critical { border-color: var(--critical); }
 .wide { overflow-x: auto; }
@@ -158,12 +171,45 @@ def _table(section: Section, clean: CleanText) -> str:
     )
 
 
+def _reference_html(value: str, clean: CleanText) -> str:
+    links: list[str] = []
+    for title, url in format_reference_entries(clean(value)):
+        if url:
+            links.append(f'<a href="{escape(url, quote=True)}">{escape(title)}</a>')
+        else:
+            links.append(escape(title))
+    return " · ".join(links)
+
+
 def _finding(finding: Finding, clean: CleanText) -> str:
+    body = "".join(
+        f'<tr><th scope="row">{escape(label)}</th><td>'
+        f"{_reference_html(value, clean) if label == 'Reference' else _text(value, clean)}"
+        "</td></tr>"
+        for label, value in finding_lines(finding)
+    )
     return (
         f'<div class="finding is-{finding.severity}"><h3><span class="{finding.severity}">'
         f"{SEVERITY_TEXT[finding.severity]}</span>: {_text(finding.title, clean)}</h3>"
-        f"{_pairs(finding_lines(finding), clean)}</div>"
+        f'<div class="wide"><table><tbody>{body}</tbody></table></div></div>'
     )
+
+
+def _kpi_html(cards: list[KpiCard] | None, clean: CleanText) -> str:
+    if not cards:
+        return ""
+    parts: list[str] = []
+    for card in cards:
+        alert = card.style if card.style in ("warning", "critical") else ""
+        card_class = f"kpi-card is-{alert}" if alert else "kpi-card"
+        val_class = f"kpi-value {alert}" if alert else "kpi-value"
+        parts.append(
+            f'<div class="{card_class}">'
+            f'<div class="kpi-label">{escape(card.label)}</div>'
+            f'<div class="{val_class}">{_text(card.value, clean)}</div>'
+            f'<div class="kpi-detail">{_text(card.detail, clean)}</div></div>'
+        )
+    return f'<div class="kpi-grid">{"".join(parts)}</div>'
 
 
 def _section(section: Section, clean: CleanText) -> str:
@@ -293,6 +339,7 @@ def render_html(
     findings: list[Finding],
     sections: list[Section],
     *,
+    kpi_cards: list[KpiCard] | None = None,
     hide_log_names: bool = False,
     generated: datetime | None = None,
 ) -> str:
@@ -302,6 +349,7 @@ def render_html(
     )
     by_id = {section.id: section for section in sections}
     status = report_status(findings, result.coverage.unparsed_percentage)
+    status_pill = format_status_pill(status, result.summary.observation_confidence)
     logs = ", ".join(_text(str(loaded.path), clean) for loaded in result.files)
     stamp = (generated or datetime.now(UTC)).isoformat(timespec="seconds")
     warning = (
@@ -324,7 +372,8 @@ def render_html(
         f"<header><h1>GC Analysis Report</h1>"
         f'<div class="muted">{logs} · {_text(by_id["header"].text, clean)}</div>'
         f'<div class="muted">Generated {stamp} by gc-analyze {__version__}</div>'
-        f'<div class="status {status}">{STATUS_TEXT[status]}</div>{warning}{diagnosis}</header>'
+        f'<div class="status {status}">{escape(status_pill)}</div>'
+        f"{_kpi_html(kpi_cards, clean)}{warning}{diagnosis}</header>"
         f"{first}{_timeline(result)}{''.join(_section(section, clean) for section in rest)}"
         "</body></html>\n"
     )

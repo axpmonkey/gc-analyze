@@ -8,14 +8,26 @@ from ..models import GC_KINDS
 
 CYCLES_KEY = "marker_cycles"
 FULL_GC_KEY = "marker_full_gc"
+FAILURE_KEY = "marker_failure"
+CHANGE_KEY = "marker_change"
+THRESHOLD_KEY = "marker_threshold"
 RESTART_KEY = "marker_restart"
-PAUSE_KEYS: tuple[str, ...] = tuple(f"pause_{kind}" for kind in GC_KINDS)
+SAFEPOINT_KEY = "pause_safepoint"
+PAUSE_KEYS: tuple[str, ...] = (*(f"pause_{kind}" for kind in GC_KINDS), SAFEPOINT_KEY)
 SPACE_KEYS: tuple[str, ...] = ("young", "eden", "survivor", "old", "humongous", "metaspace")
 HEAP_KEYS: tuple[str, ...] = (
     *("heap_used", "heap_after", "heap_committed", "heap_max"),
     *("floor", "floor_trend"),
 )
-MARKER_KEYS: tuple[str, ...] = (FULL_GC_KEY, CYCLES_KEY)
+RATE_KEYS: tuple[str, ...] = ("alloc_rate", "promo_rate")
+MARKER_KEYS: tuple[str, ...] = (
+    FULL_GC_KEY,
+    FAILURE_KEY,
+    CYCLES_KEY,
+    CHANGE_KEY,
+    THRESHOLD_KEY,
+    RESTART_KEY,
+)
 SHARE_KEYS: tuple[str, ...] = ("paused_share",)
 
 # Group title and its checkboxes, in the order shown
@@ -23,22 +35,41 @@ CHOICE_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Heap", HEAP_KEYS),
     ("Spaces", SPACE_KEYS),
     ("Pauses", PAUSE_KEYS),
+    ("Rates", RATE_KEYS),
     ("Time paused", SHARE_KEYS),
-    ("GC cycles", MARKER_KEYS),
-    ("JVM", (RESTART_KEY,)),
+    ("Overlays", MARKER_KEYS),
 )
 ALL_KEYS: frozenset[str] = frozenset(key for _, keys in CHOICE_GROUPS for key in keys)
 
 OVERVIEW = "Overview"
 PRESETS: dict[str, frozenset[str]] = {
-    OVERVIEW: frozenset({"heap_used", "heap_max", FULL_GC_KEY, RESTART_KEY, *PAUSE_KEYS}),
+    OVERVIEW: frozenset(
+        {"heap_used", "heap_max", FULL_GC_KEY, FAILURE_KEY, THRESHOLD_KEY, RESTART_KEY, *PAUSE_KEYS}
+    ),
     "Memory leak": frozenset(
         {
             *("heap_after", "heap_max", "floor", "floor_trend", "old", "metaspace"),
-            *(FULL_GC_KEY, RESTART_KEY),
+            *(FULL_GC_KEY, CHANGE_KEY, THRESHOLD_KEY, RESTART_KEY),
         }
     ),
-    "Long pauses": frozenset({*PAUSE_KEYS, "paused_share", FULL_GC_KEY, CYCLES_KEY, RESTART_KEY}),
+    "Long pauses": frozenset(
+        {
+            *PAUSE_KEYS,
+            "paused_share",
+            FULL_GC_KEY,
+            FAILURE_KEY,
+            CYCLES_KEY,
+            CHANGE_KEY,
+            THRESHOLD_KEY,
+            RESTART_KEY,
+        }
+    ),
+    "Promotion & allocation": frozenset(
+        {
+            *("young", "survivor", "old", "alloc_rate", "promo_rate"),
+            *(FULL_GC_KEY, FAILURE_KEY, RESTART_KEY),
+        }
+    ),
     "Everything": ALL_KEYS,
 }
 
@@ -103,9 +134,15 @@ def _theme(
             "pause_Initial Mark": magenta,
             "pause_Remark": aqua,
             "pause_Cleanup": yellow,
+            SAFEPOINT_KEY: violet,
+            "alloc_rate": blue,
+            "promo_rate": orange,
             "paused_share": blue,
             FULL_GC_KEY: red,
+            FAILURE_KEY: orange,
             CYCLES_KEY: violet,
+            CHANGE_KEY: magenta,
+            THRESHOLD_KEY: muted_text,
             RESTART_KEY: text,
         },
     )
@@ -164,4 +201,5 @@ PAUSE_SYMBOLS: dict[str, str] = {
     "pause_Initial Mark": "p",
     "pause_Remark": "s",
     "pause_Cleanup": "+",
+    SAFEPOINT_KEY: "x",
 }

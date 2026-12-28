@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import QModelIndex, Qt, Signal, Slot
+from PySide6.QtCore import QModelIndex, Qt, QUrl, Signal, Slot
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
+    QPlainTextEdit,
     QScrollArea,
     QSplitter,
     QTableView,
@@ -19,7 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..analysis import format_size_kb, format_time
+from ..analysis import classify_cpu_stall, format_size_kb, format_time
 from ..models import GC_KINDS, GCEvent
 from ..outputs import AnalysisReport
 from .choices import Theme
@@ -36,7 +40,11 @@ from .tables import (
     PauseRange,
     SpaceSizes,
     cause_totals,
+    event_flags,
+    format_event_details,
     pause_ranges,
+    read_event_log_context,
+    sla_pause_ranges,
     space_sizes,
     suggested_range_seconds,
 )
@@ -44,6 +52,11 @@ from .widgets import Bar, BarList, Column, RowsModel, table_view
 
 ALL_KINDS = "All pauses"
 NOT_LOGGED = "not logged"
+SLA_MODE = "SLA buckets"
+CUSTOM_MODE = "Custom width"
+METRIC_TIME = "Time paused"
+METRIC_COUNT = "Pause count"
+EVENT_FILTERS: tuple[str, ...] = ("All", "Full GCs", "Failures", "> Warning", "CPU stalls")
 
 
 def format_ms(seconds: float) -> str:
@@ -62,30 +75,47 @@ def format_size(kb: int | None) -> str:
     return "-" if kb is None else format_size_kb(kb)
 
 
-def report_browser() -> QTextBrowser:
-    """Read-only report text; links open in the system browser."""
+def report_browser(on_jump: Callable[[float], None]) -> QTextBrowser:
+    """Read-only report browser: ``jump://`` navigates Timeline; web links open externally."""
     browser = QTextBrowser()
-    browser.setOpenExternalLinks(True)
+    browser.setOpenLinks(False)
+    browser.setOpenExternalLinks(False)
     browser.setFrameShape(QTextBrowser.Shape.NoFrame)
+
+    def handle_anchor(url: QUrl) -> None:
+        if url.scheme() == "jump" and url.host() == "moment":
+            raw = url.path().lstrip("/")
+            try:
+                on_jump(float(raw))
+            except ValueError:
+                return
+        elif url.scheme() in ("http", "https"):
+            QDesktopServices.openUrl(url)
+
+    browser.anchorClicked.connect(handle_anchor)
     return browser
 
 
 class SummaryPage(QWidget):
-    """Status, findings and the parts of the report without a tab of their own."""
+    """Overview: status, KPI scorecard, story, findings and sections without their own tab."""
+
+    moment_chosen = Signal(float)
 
     def __init__(self) -> None:
         super().__init__()
-        self.report_text = report_browser()
+        self.report_text = report_browser(self.moment_chosen.emit)
         layout = QVBoxLayout(self)
         layout.addWidget(self.report_text)
 
     def show_report(self, report: AnalysisReport, theme: Theme) -> None:
         """Show ``report``."""
-        self.report_text.setHtml(summary_html(report))
+        self.report_text.setHtml(summary_html(report, theme))
 
 
 class BarsPage[Row](QWidget):
     """Bars and a table of the same rows, above the report sections on the subject."""
+
+    moment_chosen = Signal(float)
 
     def __init__(self, columns: list[Column[Row]], sections: tuple[str, ...]) -> None:
         super().__init__()
@@ -94,7 +124,7 @@ class BarsPage[Row](QWidget):
         self.bar_list = BarList("#000000")
         self.model: RowsModel[Row] = RowsModel(columns)
         self.table: QTableView = table_view(self.model)
-        self.report_text = report_browser()
+        self.report_text = report_browser(self.moment_chosen.emit)
 
         bars_area = QScrollArea()
         bars_area.setWidget(self.bar_list)
@@ -121,13 +151,13 @@ class BarsPage[Row](QWidget):
         self.model.set_rows(rows)
         self.table.resizeColumnsToContents()
 
-    def show_sections(self, report: AnalysisReport) -> None:
+    def show_sections(self, report: AnalysisReport, theme: Theme) -> None:
         """Fill the report text."""
-        self.report_text.setHtml(sections_html(report, self._sections))
+        self.report_text.setHtml(sections_html(report, self._sections, theme))
 
 
 class PausesPage(BarsPage[PauseRange]):
-    """How long pauses are: counts per range of lengths."""
+    """How long pauses are: SLA buckets or custom width, ranked by time paused or count."""
 
     def __init__(self) -> None:
         super().__init__(
@@ -139,37 +169,69 @@ class PausesPage(BarsPage[PauseRange]):
                     lambda row: _percent(row.share_percentage),
                     lambda row: row.share_percentage,
                 ),
+                Column(
+                    "Time paused",
+                    lambda row: format_total_pause(row.total_seconds),
+                    lambda row: row.total_seconds,
+                ),
+                Column(
+                    "% of time",
+                    lambda row: _percent(row.time_share_percentage),
+                    lambda row: row.time_share_percentage,
+                ),
             ],
             PAUSE_SECTIONS,
         )
         self._events: list[GCEvent] = []
         self._color = "#000000"
         self.kind = ChoiceBox()
+        self.bucket_mode = ChoiceBox()
+        self.bucket_mode.addItems([SLA_MODE, CUSTOM_MODE])
+        self.metric_choice = ChoiceBox()
+        self.metric_choice.addItems([METRIC_TIME, METRIC_COUNT])
         self.range_ms = QDoubleSpinBox()
         self.range_ms.setRange(0.1, 1_000_000)
         self.range_ms.setDecimals(1)
         self.range_ms.setSuffix(" ms")
         self.range_ms.setKeyboardTracking(False)
         self.range_ms.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
+        self._width_label = QLabel("  Width")
         self.controls.addWidget(QLabel("Show"))
         self.controls.addWidget(self.kind)
-        self.controls.addWidget(QLabel("  Range width"))
+        self.controls.addWidget(QLabel("  Buckets"))
+        self.controls.addWidget(self.bucket_mode)
+        self.controls.addWidget(self._width_label)
         self.controls.addWidget(self.range_ms)
-        self.controls.addWidget(QLabel("  Ranges without pauses are left out."))
+        self.controls.addWidget(QLabel("  Bar size"))
+        self.controls.addWidget(self.metric_choice)
         self.controls.addStretch(1)
         self.kind.activated.connect(self._kind_chosen)
+        self.bucket_mode.activated.connect(self.apply_mode)
+        self.metric_choice.activated.connect(self._draw)
         self.range_ms.valueChanged.connect(self._draw)
+        self._update_width_visibility()
 
     def show_report(self, report: AnalysisReport, theme: Theme) -> None:
-        """Show ``report``, starting from all pauses."""
+        """Show ``report``, starting from all pauses in SLA buckets by time paused."""
         self._events = report.result.events
         self._color = theme.series["pause_Young"]
         list_kinds(self.kind, self._events)
-        self.show_sections(report)
+        self.show_sections(report, theme)
         self._kind_chosen()
 
     def _chosen(self) -> list[GCEvent]:
         return events_of_kind(self._events, self.kind.currentText())
+
+    def _update_width_visibility(self) -> None:
+        custom = self.bucket_mode.currentText() == CUSTOM_MODE
+        self._width_label.setVisible(custom)
+        self.range_ms.setVisible(custom)
+
+    @Slot()
+    def apply_mode(self) -> None:
+        """Update bin-width controls and redraw bars for the selected bucket mode."""
+        self._update_width_visibility()
+        self._draw()
 
     @Slot()
     def _kind_chosen(self) -> None:
@@ -181,11 +243,33 @@ class PausesPage(BarsPage[PauseRange]):
 
     @Slot()
     def _draw(self) -> None:
-        rows = pause_ranges(self._chosen(), self.range_ms.value() / 1000)
-        bars = [
-            Bar(_range_text(row), row.count, f"{row.count:,} ({_percent(row.share_percentage)})")
-            for row in rows
-        ]
+        chosen = self._chosen()
+        rows = (
+            sla_pause_ranges(chosen)
+            if self.bucket_mode.currentText() == SLA_MODE
+            else pause_ranges(chosen, self.range_ms.value() / 1000)
+        )
+        by_time = self.metric_choice.currentText() == METRIC_TIME
+        if by_time:
+            bars = [
+                Bar(
+                    _range_text(row),
+                    row.total_seconds,
+                    f"{format_total_pause(row.total_seconds)} "
+                    f"({_percent(row.time_share_percentage)}) · {row.count:,}",
+                )
+                for row in rows
+            ]
+        else:
+            bars = [
+                Bar(
+                    _range_text(row),
+                    row.count,
+                    f"{row.count:,} ({_percent(row.share_percentage)})"
+                    f" · {format_total_pause(row.total_seconds)}",
+                )
+                for row in rows
+            ]
         self.show_rows(rows, bars, self._color)
 
 
@@ -232,18 +316,23 @@ class CausesPage(BarsPage[CauseTotals]):
             for row in rows
         ]
         self.show_rows(rows, bars, theme.series["pause_Young"])
-        self.show_sections(report)
+        self.show_sections(report, theme)
 
 
 class MemoryPage(BarsPage[SpaceSizes]):
-    """Peak use of the heap and its spaces against what was allocated for them."""
+    """Peak use of the heap and its spaces against configured max or peak committed."""
 
     def __init__(self) -> None:
         super().__init__(
             [
                 Column("Space", lambda row: row.name, lambda row: row.name, is_number=False),
                 Column(
-                    "Allocated",
+                    "Max (-Xmx / limit)",
+                    lambda row: format_size(row.max_kb),
+                    lambda row: row.max_kb,
+                ),
+                Column(
+                    "Peak committed",
                     lambda row: format_size(row.allocated_kb),
                     lambda row: row.allocated_kb,
                 ),
@@ -260,62 +349,182 @@ class MemoryPage(BarsPage[SpaceSizes]):
             ],
             MEMORY_SECTIONS,
         )
-        self.controls.addWidget(
-            QLabel("Peak use, against the largest allocated size where the log gives one (paler)")
-        )
+        self._note = QLabel()
+        self.controls.addWidget(self._note)
 
     def show_report(self, report: AnalysisReport, theme: Theme) -> None:
         """Show ``report``."""
-        rows = space_sizes(report.result.events, is_g1=report.result.summary.is_g1)
+        summary = report.result.summary
+        heap = summary.heap
+        single_max_heap = (
+            heap.max_heap_kb
+            if heap.max_heap_known
+            and not heap.exceeds_max_heap
+            and len(summary.max_heap_by_segment) <= 1
+            else None
+        )
+        meta = summary.metaspace_analysis
+        max_meta = meta.max_metaspace_kb if meta and meta.limit_known else None
+        rows = space_sizes(
+            report.result.events,
+            is_g1=summary.is_g1,
+            max_heap_kb=single_max_heap,
+            max_metaspace_kb=max_meta,
+        )
+        if len(summary.max_heap_by_segment) > 1:
+            self._note.setText(
+                "Peak across shown runs (max heap differs by run — see per-run table below)"
+            )
+        elif single_max_heap is not None:
+            self._note.setText(
+                "Peak use against configured max (-Xmx / limit) where known, else peak committed"
+            )
+        else:
+            self._note.setText(
+                "Max heap (-Xmx) not in log; bars compare against peak committed (set in Settings…)"
+            )
         bars: list[Bar] = []
         for row in rows:
             text = format_size_kb(row.peak_kb)
-            if row.allocated_kb:
-                share = row.peak_kb / row.allocated_kb * 100
-                text += f" of {format_size_kb(row.allocated_kb)} ({_percent(share)})"
-            bars.append(Bar(row.name, row.peak_kb, text, row.allocated_kb))
+            if ref := row.reference_kb:
+                basis = "max" if row.max_kb is not None else "committed"
+                share = row.peak_kb / ref * 100
+                text += f" of {format_size_kb(ref)} {basis} ({_percent(share)})"
+            bars.append(Bar(row.name, row.peak_kb, text, row.reference_kb))
         self.show_rows(rows, bars, theme.series["heap_used"])
-        self.show_sections(report)
+        self.show_sections(report, theme)
 
 
 class EventsPage(QWidget):
-    """Every pause in a sortable table."""
+    """Every pause in a searchable, filterable table with raw GC log line inspection."""
 
     pause_chosen = Signal(object)  # GCEvent
 
     def __init__(self) -> None:
         super().__init__()
         self._events: list[GCEvent] = []
+        self._warning_seconds = 5.0
         self.model: RowsModel[GCEvent] = RowsModel(_event_columns())
         self.table: QTableView = table_view(self.model)
         self.kind = ChoiceBox()
-        self.kind.activated.connect(self._kind_chosen)
+        self.quick_filter = ChoiceBox()
+        self.quick_filter.addItems(list(EVENT_FILTERS))
+        self.search_box = QLineEdit()
+        self.search_box.setPlaceholderText("Search cause, type, flags, line…")
+        self.search_box.setClearButtonEnabled(True)
+        self.count_label = QLabel()
+        self.count_label.setObjectName("hint")
+        self.details_text = QLabel("Select a pause to inspect its metrics and raw GC log lines.")
+        self.details_text.setWordWrap(True)
+        self.details_text.setTextFormat(Qt.TextFormat.PlainText)
+        self.details_text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.log_viewer = QPlainTextEdit()
+        self.log_viewer.setReadOnly(True)
+        self.log_viewer.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.log_viewer.setPlaceholderText("Raw GC log lines for the selected pause appear here.")
+
+        self.kind.activated.connect(self._apply_filters)
+        self.quick_filter.activated.connect(self._apply_filters)
+        self.search_box.textChanged.connect(self._apply_filters)
         self.table.doubleClicked.connect(self._row_activated)
+        self.table.selectionModel().currentRowChanged.connect(self._row_selected)
+
         controls = QHBoxLayout()
         controls.addWidget(QLabel("Show"))
         controls.addWidget(self.kind)
-        controls.addWidget(QLabel("  Double-click a pause to see it on the timeline."))
-        controls.addStretch(1)
+        controls.addWidget(QLabel("  Filter"))
+        controls.addWidget(self.quick_filter)
+        controls.addWidget(self.search_box, 1)
+        controls.addWidget(self.count_label)
+
+        inspector = QWidget()
+        inspector_layout = QVBoxLayout(inspector)
+        inspector_layout.setContentsMargins(6, 4, 6, 4)
+        inspector_layout.setSpacing(6)
+        inspector_layout.addWidget(self.details_text)
+        inspector_layout.addWidget(self.log_viewer, 1)
+
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        splitter.addWidget(self.table)
+        splitter.addWidget(inspector)
+        splitter.setSizes([520, 210])
+
         layout = QVBoxLayout(self)
         layout.addLayout(controls)
-        layout.addWidget(self.table, 1)
+        layout.addWidget(splitter, 1)
 
     def show_report(self, report: AnalysisReport, theme: Theme) -> None:
         """List the pauses of ``report``."""
         self._events = report.result.events
+        self._warning_seconds = report.result.summary.thresholds.longest_pause_warning_seconds
         list_kinds(self.kind, self._events)
-        self._kind_chosen()
-        # Hide the trailing File column when only one input file is loaded.
-        self.table.setColumnHidden(10, len(report.result.files) <= 1)
+        self._apply_filters()
+        # Hide trailing columns that carry no information for this log
+        self.table.setColumnHidden(9, not report.result.summary.cpu_times_logged)
+        self.table.setColumnHidden(11, report.result.summary.jvm_run_count <= 1)
+        self.table.setColumnHidden(13, len(report.result.files) <= 1)
         self.table.resizeColumnsToContents()
 
     @Slot()
-    def _kind_chosen(self) -> None:
-        self.model.set_rows(events_of_kind(self._events, self.kind.currentText()))
+    def _apply_filters(self) -> None:
+        filtered = events_of_kind(self._events, self.kind.currentText())
+        quick = self.quick_filter.currentText()
+        if quick == "Full GCs":
+            filtered = [e for e in filtered if e.gc_kind == "Full"]
+        elif quick == "Failures":
+            filtered = [
+                e
+                for e in filtered
+                if e.evacuation_failed
+                or e.to_space_exhausted
+                or e.promotion_failed
+                or e.concurrent_mode_failure
+            ]
+        elif quick == "> Warning":
+            filtered = [e for e in filtered if e.pause_time_seconds >= self._warning_seconds]
+        elif quick == "CPU stalls":
+            filtered = [
+                e
+                for e in filtered
+                if classify_cpu_stall(e.cpu_user_seconds, e.cpu_sys_seconds, e.cpu_real_seconds)
+            ]
+        query = self.search_box.text().strip().casefold()
+        if query:
+            filtered = [e for e in filtered if _event_matches(e, query)]
+        self.model.set_rows(filtered)
+        self.count_label.setText(f"{len(filtered):,} of {len(self._events):,} pauses")
+        if filtered:
+            self._show_event_inspector(filtered[0])
+        else:
+            self.details_text.setText("No pauses match the current filter.")
+            self.log_viewer.clear()
+
+    @Slot(QModelIndex, QModelIndex)
+    def _row_selected(self, current: QModelIndex, _previous: QModelIndex) -> None:
+        if current.isValid() and 0 <= current.row() < len(self.model.rows):
+            self._show_event_inspector(self.model.rows[current.row()])
+
+    def _show_event_inspector(self, event: GCEvent) -> None:
+        self.details_text.setText(format_event_details(event))
+        self.log_viewer.setPlainText(read_event_log_context(event))
 
     @Slot(QModelIndex)
     def _row_activated(self, index: QModelIndex) -> None:
-        self.pause_chosen.emit(self.model.rows[index.row()])
+        if index.isValid() and 0 <= index.row() < len(self.model.rows):
+            self.pause_chosen.emit(self.model.rows[index.row()])
+
+
+def _event_matches(event: GCEvent, query: str) -> bool:
+    haystack = " ".join(
+        [
+            event.gc_kind,
+            event.cause or "",
+            *event_flags(event),
+            str(event.line_number or ""),
+            Path(event.source_file).name if event.source_file else "",
+        ]
+    ).casefold()
+    return query in haystack
 
 
 def list_kinds(choice: QComboBox, events: list[GCEvent]) -> None:
@@ -335,12 +544,37 @@ def _percent(share: float) -> str:
 
 
 def _range_text(row: PauseRange) -> str:
+    if math.isinf(row.high_seconds):
+        return f"≥ {row.low_seconds * 1000:,.10g} ms"
     return f"{row.low_seconds * 1000:,.10g} - {row.high_seconds * 1000:,.10g} ms"
 
 
 def _event_columns() -> list[Column[GCEvent]]:
     def size(title: str, kb: Callable[[GCEvent], int | None]) -> Column[GCEvent]:
         return Column(title, lambda event: format_size(kb(event)), kb)
+
+    def reclaimed_kb(event: GCEvent) -> int | None:
+        return (event.heap_before_kb - event.heap_after_kb) if event.has_heap_data else None
+
+    def reclaimed_text(event: GCEvent) -> str:
+        delta = reclaimed_kb(event)
+        if delta is None:
+            return "-"
+        if delta < 0:
+            return f"-{format_size_kb(-delta)}"
+        return format_size_kb(delta)
+
+    def cpu_text(event: GCEvent) -> str:
+        if (
+            event.cpu_user_seconds is None
+            or event.cpu_sys_seconds is None
+            or event.cpu_real_seconds is None
+        ):
+            return "-"
+        return (
+            f"{event.cpu_user_seconds:.2f} / {event.cpu_sys_seconds:.2f} / "
+            f"{event.cpu_real_seconds:.2f}"
+        )
 
     def start_text(event: GCEvent) -> str:
         start = event.pause_start
@@ -363,8 +597,20 @@ def _event_columns() -> list[Column[GCEvent]]:
         ),
         size("Heap before", lambda event: event.heap_before_kb if event.has_heap_data else None),
         size("Heap after", lambda event: event.heap_after_kb if event.has_heap_data else None),
+        Column("Reclaimed", reclaimed_text, reclaimed_kb),
         size("Committed", lambda event: event.heap_total_kb if event.has_heap_data else None),
         size("Old after", lambda event: event.old_after_kb),
+        Column(
+            "CPU (u/s/r)",
+            cpu_text,
+            lambda event: event.cpu_real_seconds,
+        ),
+        Column(
+            "Flags",
+            lambda event: ", ".join(event_flags(event)) or "-",
+            lambda event: ", ".join(event_flags(event)),
+            is_number=False,
+        ),
         Column("JVM run", lambda event: str(event.segment), lambda event: event.segment),
         Column(
             "Log line",

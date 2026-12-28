@@ -20,12 +20,17 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
+    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QStackedWidget,
@@ -38,26 +43,31 @@ from PySide6.QtWidgets import (
 from ..analysis import format_duration
 from ..atomic import write_text_atomic
 from ..findings import report_status
+from ..jvm_config import parse_size_argument
 from ..models import DiagnosticThresholds, GCEvent
 from ..outputs import AnalysisReport, build_report
-from ..pipeline import AnalysisResult, analyze_loaded, load_files
+from ..pipeline import AnalysisResult, analyze_loaded, load_files, parse_time_option
+from ..report import format_status_pill
 from ..segments import LoadedFile
 from .choices import (
     ALL_KEYS,
+    CHANGE_KEY,
     CHOICE_GROUPS,
     CYCLES_KEY,
     DARK,
+    FAILURE_KEY,
     FULL_GC_KEY,
     LIGHT,
     OVERVIEW,
     PRESETS,
     RESTART_KEY,
+    THRESHOLD_KEY,
     Theme,
 )
-from .document import STATUS_TEXT
 from .pages import CausesPage, EventsPage, MemoryPage, PausesPage, SummaryPage
 from .series import TimelineData, build_timeline_data
 from .style import ChoiceBox, Switch, style_sheet
+from .tables import format_event_details, read_event_log_context
 from .timeline import Timeline
 
 SHOWN_SETTING = "timeline/shown"
@@ -81,6 +91,160 @@ WELCOME_TEXT = "Open a GC log, or drop one here."
 type PathsSignature = tuple[tuple[Path, int, int], ...]
 
 
+@dataclass(frozen=True, slots=True)
+class AnalysisSettings:
+    """Optional accuracy overrides mirroring CLI flags (--max-heap, --jvm-start, SLA limits)."""
+
+    max_heap_text: str = ""
+    jvm_start_text: str = ""
+    pause_warning_ms: str = ""
+    pause_critical_ms: str = ""
+    heap_warning_pct: str = ""
+    heap_critical_pct: str = ""
+
+    def has_overrides(self) -> bool:
+        """True when any override is set."""
+        return any(
+            (
+                self.max_heap_text.strip(),
+                self.jvm_start_text.strip(),
+                self.pause_warning_ms.strip(),
+                self.pause_critical_ms.strip(),
+                self.heap_warning_pct.strip(),
+                self.heap_critical_pct.strip(),
+            )
+        )
+
+    def resolve(self, workload: str) -> tuple[int | None, datetime | None, DiagnosticThresholds]:
+        """Validate and parse into ``(max_heap_bytes, jvm_start, thresholds)``."""
+        max_heap_bytes = (
+            parse_size_argument(self.max_heap_text.strip()) if self.max_heap_text.strip() else None
+        )
+        jvm_start = (
+            parse_time_option(self.jvm_start_text.strip(), "JVM start", None)
+            if self.jvm_start_text.strip()
+            else None
+        )
+        policy = DiagnosticThresholds.for_workload(workload)
+        updates: dict[str, float] = {}
+        for field_name, raw, scale, label in (
+            (
+                "longest_pause_warning_seconds",
+                self.pause_warning_ms,
+                1000.0,
+                "Single pause warning",
+            ),
+            (
+                "longest_pause_critical_seconds",
+                self.pause_critical_ms,
+                1000.0,
+                "Single pause critical",
+            ),
+            ("heap_warning_percentage", self.heap_warning_pct, 1.0, "Heap warning %"),
+            ("heap_critical_percentage", self.heap_critical_pct, 1.0, "Heap critical %"),
+        ):
+            text = raw.strip()
+            if not text:
+                continue
+            try:
+                value = float(text)
+            except ValueError as exc:
+                raise ValueError(f"{label} must be a number") from exc
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{label} must be positive")
+            if scale == 1.0 and value > 100:
+                raise ValueError(f"{label} must be at most 100")
+            updates[field_name] = value / scale
+        thresholds = policy.model_copy(update=updates)
+        if thresholds.longest_pause_warning_seconds >= thresholds.longest_pause_critical_seconds:
+            raise ValueError("Single pause warning limit must be below the critical limit")
+        if thresholds.heap_warning_percentage >= thresholds.heap_critical_percentage:
+            raise ValueError("Heap warning % must be below heap critical %")
+        return max_heap_bytes, jvm_start, thresholds
+
+
+class AnalysisSettingsDialog(QDialog):
+    """Compact dialog exposing CLI accuracy options (--max-heap, --jvm-start, thresholds)."""
+
+    def __init__(
+        self, current: AnalysisSettings, workload: str, parent: QWidget | None = None
+    ) -> None:
+        super().__init__(parent)
+        self._workload = workload
+        self.setWindowTitle("Analysis Settings")
+        self.setMinimumWidth(440)
+        self.max_heap_input = QLineEdit(current.max_heap_text)
+        self.max_heap_input.setPlaceholderText("e.g. 4g or 2048m (blank = read from log)")
+        self.jvm_start_input = QLineEdit(current.jvm_start_text)
+        self.jvm_start_input.setPlaceholderText("e.g. 2026-11-10T14:00:00-05:00 (uptime-only logs)")
+        self.pause_warn_input = QLineEdit(current.pause_warning_ms)
+        self.pause_warn_input.setPlaceholderText("blank = workload default")
+        self.pause_crit_input = QLineEdit(current.pause_critical_ms)
+        self.pause_crit_input.setPlaceholderText("blank = workload default")
+        self.heap_warn_input = QLineEdit(current.heap_warning_pct)
+        self.heap_warn_input.setPlaceholderText("blank = 80")
+        self.heap_crit_input = QLineEdit(current.heap_critical_pct)
+        self.heap_crit_input.setPlaceholderText("blank = 95")
+        self.error_label = QLabel()
+        self.error_label.setWordWrap(True)
+
+        form = QFormLayout()
+        form.addRow("Max heap (-Xmx)", self.max_heap_input)
+        form.addRow("JVM start time", self.jvm_start_input)
+        form.addRow("Single pause warning (ms)", self.pause_warn_input)
+        form.addRow("Single pause critical (ms)", self.pause_crit_input)
+        form.addRow("Post-GC heap warning (%)", self.heap_warn_input)
+        form.addRow("Post-GC heap critical (%)", self.heap_crit_input)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel
+            | QDialogButtonBox.StandardButton.RestoreDefaults
+        )
+        buttons.accepted.connect(self._validate_and_accept)
+        buttons.rejected.connect(self.reject)
+        restore = buttons.button(QDialogButtonBox.StandardButton.RestoreDefaults)
+        restore.clicked.connect(self._clear_all)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+        layout.addLayout(form)
+        layout.addWidget(self.error_label)
+        layout.addWidget(buttons)
+
+    def _clear_all(self) -> None:
+        for field in (
+            self.max_heap_input,
+            self.jvm_start_input,
+            self.pause_warn_input,
+            self.pause_crit_input,
+            self.heap_warn_input,
+            self.heap_crit_input,
+        ):
+            field.clear()
+        self.error_label.clear()
+
+    def values(self) -> AnalysisSettings:
+        """Current form values."""
+        return AnalysisSettings(
+            max_heap_text=self.max_heap_input.text().strip(),
+            jvm_start_text=self.jvm_start_input.text().strip(),
+            pause_warning_ms=self.pause_warn_input.text().strip(),
+            pause_critical_ms=self.pause_crit_input.text().strip(),
+            heap_warning_pct=self.heap_warn_input.text().strip(),
+            heap_critical_pct=self.heap_crit_input.text().strip(),
+        )
+
+    @Slot()
+    def _validate_and_accept(self) -> None:
+        try:
+            self.values().resolve(self._workload)
+        except ValueError as exc:
+            self.error_label.setText(str(exc))
+            return
+        self.accept()
+
+
 def _paths_signature(paths: list[Path]) -> PathsSignature | None:
     """(resolved path, mtime_ns, size) for cache validation; None if any file cannot be stat'd."""
     entries: list[tuple[Path, int, int]] = []
@@ -101,6 +265,7 @@ class LoadedAnalysis:
     data: TimelineData
     files: list[LoadedFile]
     signature: PathsSignature | None = None
+    jvm_start_key: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,6 +311,7 @@ class AnalysisTask(QRunnable):
         segment: str,
         time_range: TimeRange | None = None,
         workload: str = "server",
+        analysis_settings: AnalysisSettings | None = None,
         loaded_files: list[LoadedFile] | None = None,
         signature: PathsSignature | None = None,
     ) -> None:
@@ -155,24 +321,29 @@ class AnalysisTask(QRunnable):
         self._request, self._paths, self._segment = request, paths, segment
         self._time_range = time_range
         self._workload = workload
+        self._settings = analysis_settings or AnalysisSettings()
         self._loaded_files = loaded_files
         self._signature = signature
 
     @override
     def run(self) -> None:
         try:
+            max_heap_bytes, jvm_start, thresholds = self._settings.resolve(self._workload)
             start = end = None
             if self._time_range is not None:
                 start, end = (moment.isoformat() for moment in self._time_range.times())
             files = (
-                self._loaded_files if self._loaded_files is not None else load_files(self._paths)
+                self._loaded_files
+                if self._loaded_files is not None
+                else load_files(self._paths, jvm_start=jvm_start)
             )
             result = analyze_loaded(
                 files,
                 segment=self._segment,
                 start=start,
                 end=end,
-                thresholds=DiagnosticThresholds.for_workload(self._workload),
+                thresholds=thresholds,
+                max_heap_bytes=max_heap_bytes,
             )
             if not result.events:
                 raise ValueError("No GC pauses in this range")
@@ -181,6 +352,7 @@ class AnalysisTask(QRunnable):
                 build_timeline_data(result),
                 files,
                 self._signature if self._signature is not None else _paths_signature(self._paths),
+                self._settings.jvm_start_text,
             )
         except (ValueError, OSError) as exc:
             self.signals.failed.emit(self._request, str(exc))
@@ -224,6 +396,10 @@ class MainWindow(QMainWindow):
         self.status = QLabel()
         self.headline = QLabel()
         self.readout = QLabel()
+        self.selection_readout = QLabel()
+        self.inspector_frame = QFrame()
+        self.inspector_details = QLabel()
+        self.inspector_log = QPlainTextEdit()
         self.message = QLabel(WELCOME_TEXT)
         self.open_button = QPushButton("Open a log…")
         self.summary_page = SummaryPage()
@@ -232,10 +408,13 @@ class MainWindow(QMainWindow):
         self.memory_page = MemoryPage()
         self.events_page = EventsPage()
         self.tabs = QTabWidget()
-        self.export_action = QAction("Export report…", self)
-        self.analyze_range_action = QAction("Analyze this range", self)
-        self.whole_log_action = QAction("Back to whole log", self)
+        self.export_action = QAction("Export…", self)
+        self.settings_action = QAction("Settings…", self)
+        self.select_range_action = QAction("Select range", self)
+        self.analyze_range_action = QAction("Analyze range", self)
+        self.whole_log_action = QAction("Whole log", self)
         self.report: AnalysisReport | None = None
+        self._analysis_settings = AnalysisSettings()
         self._pages = QStackedWidget()
         self._paths: list[Path] = []
         self._request = 0
@@ -245,12 +424,12 @@ class MainWindow(QMainWindow):
         self._time_range: TimeRange | None = None  # part of the log being shown, None for all
         self._requested_range: TimeRange | None = None
         self._whole_log: LoadedAnalysis | None = None  # to go back to without reading it again
-        self._cached_files: tuple[PathsSignature, list[LoadedFile]] | None = None
+        self._cached_files: tuple[PathsSignature, str, list[LoadedFile]] | None = None
         self._tasks: dict[int, AnalysisTask] = {}
         self._changing_choices = False
 
         self.setWindowTitle("gc-analyze")
-        self.resize(1280, 820)
+        self.resize(1320, 860)
         self.setAcceptDrops(True)
         self._build_toolbar()
         self._build_body()
@@ -274,24 +453,29 @@ class MainWindow(QMainWindow):
         self.export_action.setEnabled(False)
         self.export_action.triggered.connect(self.choose_export)
         toolbar.addAction(self.export_action)
+        self.settings_action.setToolTip("Set max heap (-Xmx), JVM start time, or custom SLA limits")
+        self.settings_action.triggered.connect(self.edit_settings)
+        toolbar.addAction(self.settings_action)
         toolbar.addSeparator()
         toolbar.addWidget(QLabel(" Workload "))
         toolbar.addWidget(self.workload_choice)
         self.workload_choice.activated.connect(self._workload_chosen)
-        toolbar.addWidget(QLabel(" JVM run "))
+        toolbar.addWidget(QLabel(" Run "))
         toolbar.addWidget(self.run_choice)
         self.run_choice.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.run_choice.setMinimumContentsLength(10)
         self.run_choice.setEnabled(False)
         self.run_choice.activated.connect(self._run_chosen)
-        toolbar.addWidget(QLabel("  Timeline shows "))
-        self.preset_choice.addItems([*PRESETS, CUSTOM_PRESET])
-        self.preset_choice.activated.connect(self._preset_chosen)
-        toolbar.addWidget(self.preset_choice)
         toolbar.addSeparator()
         reset_action = QAction("Reset zoom", self)
         reset_action.setShortcut(QKeySequence("Ctrl+0"))
         reset_action.triggered.connect(self.timeline.reset_zoom)
         toolbar.addAction(reset_action)
+        self.select_range_action.setCheckable(True)
+        self.select_range_action.setEnabled(False)
+        self.select_range_action.setToolTip("Highlight a time range on the timeline for live stats")
+        self.select_range_action.toggled.connect(self._select_range_toggled)
+        toolbar.addAction(self.select_range_action)
         self.analyze_range_action.triggered.connect(self.analyze_visible_range)
         toolbar.addAction(self.analyze_range_action)
         self.whole_log_action.triggered.connect(self.show_whole_log)
@@ -306,15 +490,24 @@ class MainWindow(QMainWindow):
         self.headline.setTextFormat(Qt.TextFormat.PlainText)
         self.readout.setTextFormat(Qt.TextFormat.PlainText)
         self.readout.setMinimumHeight(self.readout.fontMetrics().height() + 12)
+        self.selection_readout.setTextFormat(Qt.TextFormat.PlainText)
+        self.selection_readout.setObjectName("hint")
+        self.selection_readout.setVisible(False)
         self.headline.setObjectName("headline")
         self.readout.setObjectName("readout")
         self.message.setObjectName("welcome")
         self.status.setObjectName("status")
         self.timeline.pause_described.connect(self.readout.setText)
+        self.timeline.pause_selected.connect(self._inspect_pause)
+        self.timeline.selection_changed.connect(self._selection_updated)
+
+        self._build_pause_inspector()
 
         plot_side, plot_layout = card()
         plot_layout.addWidget(self.timeline, 1)
+        plot_layout.addWidget(self.selection_readout)
         plot_layout.addWidget(self.readout)
+        plot_layout.addWidget(self.inspector_frame)
 
         timeline_page = QWidget()
         page_layout = QHBoxLayout(timeline_page)
@@ -324,7 +517,7 @@ class MainWindow(QMainWindow):
         page_layout.addWidget(plot_side, 1)
         self.tabs.addTab(timeline_page, TIMELINE_TAB)
         for page, title in (
-            (self.summary_page, "Summary"),
+            (self.summary_page, "Overview"),
             (self.pauses_page, "Pauses"),
             (self.causes_page, "Causes"),
             (self.memory_page, "Memory"),
@@ -334,6 +527,13 @@ class MainWindow(QMainWindow):
             frame_layout.addWidget(page)
             self.tabs.addTab(frame, title)
         self.events_page.pause_chosen.connect(self._show_pause)
+        for report_page in (
+            self.summary_page,
+            self.pauses_page,
+            self.causes_page,
+            self.memory_page,
+        ):
+            report_page.moment_chosen.connect(self._show_moment)
         self.tabs.setDocumentMode(True)
         self.tabs.tabBar().setDrawBase(False)
         analysis_page = QWidget()
@@ -350,6 +550,27 @@ class MainWindow(QMainWindow):
         self._pages.addWidget(self._build_welcome())
         self._pages.addWidget(analysis_page)
         self.setCentralWidget(self._pages)
+
+    def _build_pause_inspector(self) -> None:
+        self.inspector_frame.setObjectName("card")
+        self.inspector_frame.setVisible(False)
+        self.inspector_details.setWordWrap(True)
+        self.inspector_details.setTextFormat(Qt.TextFormat.PlainText)
+        self.inspector_details.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.inspector_log.setReadOnly(True)
+        self.inspector_log.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.inspector_log.setMaximumHeight(130)
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(lambda: self.inspector_frame.setVisible(False))
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.addWidget(self.inspector_details, 1)
+        header.addWidget(close_btn, 0, Qt.AlignmentFlag.AlignTop)
+        layout = QVBoxLayout(self.inspector_frame)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+        layout.addLayout(header)
+        layout.addWidget(self.inspector_log)
 
     def _build_welcome(self) -> QWidget:
         page = QWidget()
@@ -375,6 +596,15 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(content)
         layout.setContentsMargins(0, 0, 4, 0)
         layout.setSpacing(10)
+        preset_card, preset_layout = card(margin=12)
+        preset_layout.setSpacing(6)
+        preset_title = QLabel("Preset")
+        preset_title.setObjectName("groupTitle")
+        self.preset_choice.addItems([*PRESETS, CUSTOM_PRESET])
+        self.preset_choice.activated.connect(self._preset_chosen)
+        preset_layout.addWidget(preset_title)
+        preset_layout.addWidget(self.preset_choice)
+        layout.addWidget(preset_card)
         for title, keys in CHOICE_GROUPS:
             group, group_layout = card(margin=12)
             group_layout.setSpacing(1)
@@ -392,7 +622,10 @@ class MainWindow(QMainWindow):
             layout.addWidget(group)
         layout.addStretch(1)
         self.checkboxes[FULL_GC_KEY].setText("Full GC lines")
+        self.checkboxes[FAILURE_KEY].setText("GC failures")
         self.checkboxes[CYCLES_KEY].setText("Concurrent cycles")
+        self.checkboxes[CHANGE_KEY].setText("Detected changes")
+        self.checkboxes[THRESHOLD_KEY].setText("Threshold lines")
         self.checkboxes[RESTART_KEY].setText("JVM restarts")
         area = QScrollArea()
         area.setWidget(content)
@@ -451,6 +684,21 @@ class MainWindow(QMainWindow):
         self.settings.setValue(LOG_SCALE_SETTING, "true" if enabled else "false")
         self.timeline.set_log_pauses(enabled)
 
+    @Slot(bool)
+    def _select_range_toggled(self, enabled: bool) -> None:
+        self.timeline.set_select_mode(enabled)
+
+    @Slot(str)
+    def _selection_updated(self, text: str) -> None:
+        self.selection_readout.setText(text)
+        self.selection_readout.setVisible(bool(text))
+
+    @Slot(object)
+    def _inspect_pause(self, event: GCEvent) -> None:
+        self.inspector_details.setText(format_event_details(event))
+        self.inspector_log.setPlainText(read_event_log_context(event))
+        self.inspector_frame.setVisible(True)
+
     def _label_choices(self, data: TimelineData) -> None:
         """Name, color and enable each checkbox for the log on screen."""
         for key, checkbox in self.checkboxes.items():
@@ -460,12 +708,41 @@ class MainWindow(QMainWindow):
                 reason = series.unavailable_reason
             elif key == CYCLES_KEY:
                 reason = data.cycles_unavailable_reason
+            elif key == FAILURE_KEY:
+                reason = data.failures_unavailable_reason
+            elif key == CHANGE_KEY:
+                reason = data.changes_unavailable_reason
+            elif key == THRESHOLD_KEY:
+                reason = (
+                    None
+                    if data.pause_warning_seconds > 0
+                    or data.max_gc_pause_seconds is not None
+                    or data.ihop_gb is not None
+                    else "No pause or heap threshold available"
+                )
             elif key == RESTART_KEY:
                 reason = data.restarts_unavailable_reason
             else:
                 reason = data.series["pause_Full"].unavailable_reason
             checkbox.setEnabled(reason is None)
             checkbox.setToolTip(reason or "")
+
+    # ---------------------------------------------------------------- settings
+
+    @Slot()
+    def edit_settings(self) -> None:
+        """Configure optional accuracy overrides (--max-heap, --jvm-start, SLA thresholds)."""
+        dialog = AnalysisSettingsDialog(
+            self._analysis_settings, self.workload_choice.currentText(), self
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        self._analysis_settings = dialog.values()
+        self.settings_action.setText(
+            "Settings… *" if self._analysis_settings.has_overrides() else "Settings…"
+        )
+        if self._paths and not self._loading:
+            self.open_logs(self._paths, segment=str(self.run_choice.currentData() or "latest"))
 
     # ---------------------------------------------------------------- opening logs
 
@@ -490,14 +767,18 @@ class MainWindow(QMainWindow):
         self.export_action.setEnabled(False)
         self.run_choice.setEnabled(False)
         self.workload_choice.setEnabled(False)
+        self.select_range_action.setChecked(False)
+        self.select_range_action.setEnabled(False)
         self.analyze_range_action.setEnabled(False)
         self.whole_log_action.setEnabled(False)
         signature = _paths_signature(paths)
+        jvm_start_key = self._analysis_settings.jvm_start_text
         cached = (
-            self._cached_files[1]
+            self._cached_files[2]
             if self._cached_files is not None
             and signature is not None
             and self._cached_files[0] == signature
+            and self._cached_files[1] == jvm_start_key
             else None
         )
         task = AnalysisTask(
@@ -506,6 +787,7 @@ class MainWindow(QMainWindow):
             segment,
             time_range,
             self.workload_choice.currentText(),
+            analysis_settings=self._analysis_settings,
             loaded_files=cached,
             signature=signature,
         )
@@ -525,7 +807,7 @@ class MainWindow(QMainWindow):
         self._loading = False
         self.workload_choice.setEnabled(True)
         if loaded.signature is not None:
-            self._cached_files = (loaded.signature, loaded.files)
+            self._cached_files = (loaded.signature, loaded.jvm_start_key, loaded.files)
         self._selected_segment = self._requested_segment
         self._time_range = self._requested_range
         if self._time_range is None:
@@ -538,23 +820,27 @@ class MainWindow(QMainWindow):
         if self._loading or self.report is None:
             self.whole_log_action.setEnabled(False)
             self.analyze_range_action.setEnabled(False)
+            self.select_range_action.setEnabled(False)
             return
         data = self.timeline.data
+        self.select_range_action.setEnabled(data is not None)
         self.whole_log_action.setEnabled(
             self._time_range is not None and self._whole_log is not None
         )
         if data is not None and not data.wall_clock:
             self.analyze_range_action.setEnabled(False)
-            self.analyze_range_action.setToolTip("This log has no dates to select a range by")
+            self.analyze_range_action.setToolTip(
+                "This log has no dates; set JVM start time in Settings… to analyze a range"
+            )
             return
         self.analyze_range_action.setEnabled(self.timeline.zoomed_range() is not None)
         self.analyze_range_action.setToolTip(
-            "Findings and figures for only the time on screen. Zoom in on the timeline first"
+            "Findings and figures for only the selected or zoomed time range"
         )
 
     @Slot()
     def analyze_visible_range(self) -> None:
-        """Analyze only the part of the log the timeline shows."""
+        """Analyze only the selected or visible part of the timeline."""
         data, visible = self.timeline.data, self.timeline.zoomed_range()
         if data is None or visible is None or not data.wall_clock:
             return
@@ -575,7 +861,12 @@ class MainWindow(QMainWindow):
         """Fill the window with one analysis."""
         self._label_choices(loaded.data)
         self._list_runs(loaded.report.result, loaded.data)
-        self.readout.setText("Move over the timeline to read a pause. Scroll to zoom, drag to pan.")
+        self.inspector_frame.setVisible(False)
+        self.selection_readout.setVisible(False)
+        self.select_range_action.setChecked(False)
+        self.readout.setText(
+            "Hover to read a pause · Click to inspect raw log · Scroll to zoom, drag to pan."
+        )
         headline = describe_analysis(loaded.report.result, loaded.data)
         if self._time_range is not None:
             headline = f"Only {self._time_range.describe()}  ·  {headline}"
@@ -589,7 +880,8 @@ class MainWindow(QMainWindow):
         status = report_status(
             loaded.report.findings, loaded.report.result.coverage.unparsed_percentage
         )
-        self.status.setText(STATUS_TEXT[status])
+        pill = format_status_pill(status, loaded.report.result.summary.observation_confidence)
+        self.status.setText(pill)
         self.status.setProperty("status", status)
         self.status.style().polish(self.status)  # style sheet rules depend on the property
         self._update_range_actions()
@@ -636,6 +928,11 @@ class MainWindow(QMainWindow):
     def _show_pause(self, event: GCEvent) -> None:
         self.tabs.setCurrentIndex(0)
         self.timeline.show_pause(event)
+
+    @Slot(float)
+    def _show_moment(self, moment: float) -> None:
+        self.tabs.setCurrentIndex(0)
+        self.timeline.show_moment(moment)
 
     # ---------------------------------------------------------------- export
 
@@ -727,15 +1024,26 @@ class MainWindow(QMainWindow):
         self.timeline.set_theme(current_theme())
         if self.report is not None:
             pause_kind = self.pauses_page.kind.currentText()
+            pause_mode = self.pauses_page.bucket_mode.currentText()
+            pause_metric = self.pauses_page.metric_choice.currentText()
             pause_width = self.pauses_page.range_ms.value()
             event_kind = self.events_page.kind.currentText()
+            event_filter = self.events_page.quick_filter.currentText()
+            event_search = self.events_page.search_box.text()
             self._fill_tabs(self.report)
             if self.pauses_page.kind.findText(pause_kind) >= 0:
                 self.pauses_page.kind.setCurrentText(pause_kind)
-                self.pauses_page.range_ms.setValue(pause_width)
+            if self.pauses_page.bucket_mode.findText(pause_mode) >= 0:
+                self.pauses_page.bucket_mode.setCurrentText(pause_mode)
+            if self.pauses_page.metric_choice.findText(pause_metric) >= 0:
+                self.pauses_page.metric_choice.setCurrentText(pause_metric)
+            self.pauses_page.range_ms.setValue(pause_width)
+            self.pauses_page.apply_mode()
             if self.events_page.kind.findText(event_kind) >= 0:
                 self.events_page.kind.setCurrentText(event_kind)
-                self.events_page.kind.activated.emit(self.events_page.kind.currentIndex())
+            if self.events_page.quick_filter.findText(event_filter) >= 0:
+                self.events_page.quick_filter.setCurrentText(event_filter)
+            self.events_page.search_box.setText(event_search)
 
     @override
     def closeEvent(self, event: QCloseEvent) -> None:
