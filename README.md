@@ -73,58 +73,67 @@ longest pause, the share of time paused and any GC lines that were not understoo
 
 | Status | Meaning |
 |---|---|
-| **No problems found** | Nothing passed a warning limit. Check **Data Notes** for what the log could not show. |
+| **No warnings** | Nothing passed a warning limit. When observation is limited (short log, startup only, or missing data), the badge notes the confidence level; check **Data Notes** for what the log could not show. |
 | **Warnings** | At least one measurement passed a warning limit. |
 | **Critical** | At least one finding needs prompt attention. |
 
 | Tab | Question it answers |
 |---|---|
-| **Timeline** | When did it happen, and what was the heap doing at the time? |
-| **Summary** | What is wrong, what is the evidence, and what should I do? Also has data notes, parsing coverage, JVM restarts and JVM settings. |
-| **Pauses** | How long are the pauses, and is a long one rare or typical? |
+| **Timeline** | When did it happen, and what were the heap, spaces, rates and pauses doing at the time? |
+| **Overview** | What is wrong, what are the headline KPIs, what is the evidence, and what should I do? Also has data notes, parsing coverage, JVM restarts and JVM settings. Click any timestamp to jump to it on the timeline. |
+| **Pauses** | How long are the pauses, and which latency bucket costs the most downtime? Defaults to SLA buckets sized by **Time paused** (with **Pause count** and **Custom width** toggles). |
 | **Causes** | What triggered the collections, and which cause cost the most time? |
-| **Memory** | How full did the heap and each space get? Is memory use rising? |
-| **Events** | What are the details of each pause? Click a heading to sort; double-click a pause to see it on the timeline. |
+| **Memory** | How full did the heap and each space get against configured max (`-Xmx`) or peak committed? Is memory use rising? |
+| **Events** | What are the details and raw log lines of each pause? Search or filter (`Full GCs`, `Failures`, `> Warning`, `CPU stalls`), select a row to read its raw GC log record, or double-click to see it on the timeline. |
 
-![The Summary tab: a Critical status, what happened in numbered steps, what to do, and then each finding with its evidence.](docs/images/summary-tab.png)
+![The Overview tab: Critical status, headline KPI cards, and summary with clickable timestamps that jump to the timeline.](docs/images/summary-tab.png)
 
 ### Use the timeline
 
 - **Zoom** with the mouse wheel and **drag** to move. **Reset zoom** (Ctrl+0) shows the whole log.
-- **Point at a pause** to read its time, kind, cause, length, heap before and after, and line in
-  the log. When many pauses share one spot, you see the longest; zoom in to separate them.
-- **Switch series on and off** in the list on the left. A greyed-out switch means the log has no
-  data for it; hold the pointer over it for the reason.
-- **Log scale** makes short pauses readable next to very long ones.
+- **Hover over a pause** to read its time, kind, cause, length, heap before and after, failure or
+  CPU-stall flags, and line in the log. When many pauses share one spot, you see the longest;
+  zoom in to separate them.
+- **Click a pause** to open the bottom **Pause Inspector** with every parsed metric and the raw
+  GC log lines around that pause.
+- **Switch series and overlays on and off** in the list on the left. A greyed-out switch means the
+  log has no data for it; hold the pointer over it for the reason.
+- **Log scale** makes short pauses readable next to very long ones. **Metaspace** opens in its own
+  auto-scaled panel (MiB or GiB) so class metadata growth is never flattened against a multi-GiB
+  heap.
 
-**Timeline shows** has ready-made views:
+**Preset** at the top of the left sidebar has ready-made views:
 
-| View | Shows |
+| Preset | Shows |
 |---|---|
-| **Overview** | Heap use, max heap and every pause |
-| **Memory leak** | Heap after GC, heap floor and its trend, old generation and metaspace |
-| **Long pauses** | Every pause, share of time paused, and concurrent cycles |
-| **Everything** | All series |
+| **Overview** | Heap use, max heap, all GC pauses and non-GC safepoints, Full GC lines, GC failures, threshold lines, and JVM restarts |
+| **Memory leak** | Heap after GC, heap floor and its trend, old generation, metaspace, Full GC lines, detected changes, threshold lines, and JVM restarts |
+| **Long pauses** | Every pause and non-GC safepoint, share of time paused, Full GC lines, GC failures, concurrent cycles, detected changes, threshold lines, and JVM restarts |
+| **Promotion & allocation** | Young, survivor, old, allocation rate and promotion rate (MiB/s), Full GC lines, GC failures, and JVM restarts |
+| **Everything** | All series and overlays |
 
-Every view also marks Full GCs and JVM restarts. The **heap floor** is the memory still in use
-after collections that clear out the old generation. It is the best sign in a GC log of how much
-memory the application really holds. With some collectors it measures the old generation only, and
-the switch is then named for that.
+The **heap floor** is the memory still in use after collections that clear out the old generation.
+It is the best sign in a GC log of how much memory the application really holds. With some
+collectors it measures the old generation only, and the switch is then named for that.
+**Threshold lines** draw horizontal reference lines for the pause warning limit,
+`-XX:MaxGCPauseMillis` (when logged), and G1 IHOP / CMS initiating occupancy.
 
 ### Analyze part of the log
 
-Zoom in on an incident, then choose **Analyze this range**. Every tab, the status and the exported
-report then cover only the time on screen, and the line at the top starts with **Only** and that
-range. **Back to whole log** returns to the full analysis.
+Use **Select range** to drag a highlighted brush across an incident (showing live pause count,
+P99/P95, max pause, and % paused as you drag), or zoom in directly, then choose **Analyze range**.
+Every tab, the status and the exported report then cover only that time range, and the line at the
+top starts with **Only** and that range. **Whole log** returns to the full analysis.
 
-- When the log covers the same hours one day earlier, **Summary** compares the two.
+- When the log covers the same hours one day earlier, **Overview** compares the two.
 - A short range can leave out what a finding needs. A memory trend, for example, needs at least
   three samples over an hour. Read the whole log before you decide that a problem is absent.
-- The log needs dates. The button stays grey for a log with JVM uptime only.
+- The log needs dates. For a log with JVM uptime only, set **JVM start time** in **Settings…** to
+  enable range analysis.
 
 ### JVM restarts
 
-When a log covers more than one run of the JVM, the window opens the latest one. Use **JVM run** to
+When a log covers more than one run of the JVM, the window opens the latest one. Use **Run** to
 choose another, or **All runs** to see them on one timeline with each restart marked and the gap in
 the log shaded. Logs that record only JVM uptime have no **All runs** choice, because their runs
 cannot be placed on one clock. See [JVM restarts](#analyze-rotated-files-and-jvm-restarts) for what
@@ -132,17 +141,17 @@ a restart can and cannot tell you.
 
 ### Export a report
 
-Choose **Export report** (Ctrl+S). The report covers the JVM run and
+Choose **Export** (Ctrl+S). The report covers the JVM run and
 the time range you are analyzing.
 
 | Format | Use it for |
 |---|---|
-| **Web page** (`.html`) | Sending to other people. One file with the findings, tables and a timeline picture; opens in any browser. |
+| **Web page** (`.html`) | Sending to other people. One file with KPI cards, findings, tables and a timeline picture; opens in any browser. |
 | **Web page without log file names** (`.html`) | The same, with each file name replaced by `log 1`, `log 2`, ... |
-| **Markdown** (`.md`) | Tickets and wikis; has every table row. |
+| **Markdown** (`.md`) | Tickets and wikis; has every table row and clickable reference links. |
 | **JSON** (`.json`) | Scripts and dashboards. |
 
-![The web page report: status, what happened and what to do at the top, then a picture of heap use and pauses over time.](docs/images/web-report.png)
+![The web page report: status and headline KPI cards at the top, followed by the summary, what happened, what to do, and a timeline picture.](docs/images/web-report.png)
 
 The ending of the file name decides the format, so check that it matches the format you chose.
 
@@ -150,15 +159,20 @@ Read a report before you share it. The web page and Markdown show the log's file
 folder; the JSON report has the full path. Dates, JVM settings and quoted log lines stay in every
 format, even in the web page without file names.
 
-### What only the terminal can do
+### Settings in the window and what only the terminal can do
 
-The window starts with the `server` limits. Select a **Workload** to reanalyze the whole selected run. Use
-[the terminal](#run-from-a-terminal-with-uv) to:
+The window starts with the `server` limits. Select a **Workload** to reanalyze the whole selected
+run, or choose **Settings…** in the toolbar to supply a **Max heap (`-Xmx`)**, a **JVM start
+time** (for uptime-only logs), or custom single-pause and post-GC heap warning/critical limits.
 
-- analyze a time window given as exact times (`--start`, `--end`)
-- set your own pause, overhead or heap limits
-- supply a maximum heap or JVM start time that the log does not record
-- export every pause as JSON Lines, or run the analysis from a script or monitoring check
+Use [the terminal](#run-from-a-terminal-with-uv) to:
+
+- analyze a time window given as exact ISO 8601 times (`--start`, `--end`)
+- set custom P99 or GC overhead limits (`--p99-*`, `--overhead-*`), `--full-gc-streak`, or
+  `--min-rate-window`
+- print focused terminal views (`--section`, `--full`) or a `<= 5 KB` Markdown `--brief`
+- export every pause as JSON Lines (`--export-events`), or run the analysis from a script or
+  monitoring check
 
 ## Read the findings
 
@@ -182,24 +196,25 @@ it began and the figures before and after.
 
 ## Work through a problem
 
-Start with **What Happened** at the top of **Summary**, or with the first finding when the report
-has no such section. Then confirm it on the timeline. A GC log shows what the collector did and when. It does not show which objects or code used the memory, so use it
-to decide where to look next.
+Start with **What Happened** at the top of **Overview**, or with the first finding when the report
+has no such section. Click any timestamp to confirm it on the timeline, or click a pause to read
+its raw GC log record. A GC log shows what the collector did and when. It does not show which
+objects or code used the memory, so use it to decide where to look next.
 
 | What you see | Where to look | What it can mean |
 |---|---|---|
-| The application froze | **Events**, sorted by **Pause**. Compare the time with the freeze. | A pause at that moment explains it. If there is none, look at **Safepoint timing** in the report, then outside GC: locks, CPU, disk or a slow dependency. |
-| It is slow, but no single pause is long | **Timeline**, **Long pauses** view: **% of time paused** | Many short pauses add up. Compare the allocation rate and the size of the young generation. |
+| The application froze | **Events**, sorted by **Pause** (or filtered to **> Warning** / **CPU stalls**). Compare the time with the freeze. | A pause at that moment explains it. If there is none, enable **Non-GC safepoints** on the timeline and check **Safepoint timing**, then look outside GC: locks, CPU, disk or a slow dependency. |
+| It is slow, but no single pause is long | **Timeline**, **Long pauses** or **Promotion & allocation** preset | Many short pauses add up. Compare the allocation rate, promotion rate, and the size of the young generation. |
 | Full GCs are frequent | **Causes** | Under heap pressure, see how much memory each one frees. `System.gc()` points to code or a tool asking for them; `Metadata GC Threshold` points to class metadata, not the heap. |
 | Full GCs run back to back and free little | **Timeline**: heap before and after each one | The heap is nearly full of objects still in use. Expect long stalls or an `OutOfMemoryError`. Raise the heap or find what holds the memory. |
-| Memory might be leaking | **Timeline**, **Memory leak** view; **Memory** tab | A heap floor that keeps rising under steady load suggests growing retention. Confirm with a class histogram or heap dump. A floor that rises and then levels off is often a cache filling. |
-| The JVM restarted | **JVM Restarts** in **Summary** | Back-to-back Full GCs just before the end suggest memory trouble. The log cannot tell a crash from a planned restart. |
+| Memory might be leaking | **Timeline**, **Memory leak** preset; **Memory** tab | A heap floor that keeps rising under steady load suggests growing retention. Confirm with a class histogram or heap dump. A floor that rises and then levels off is often a cache filling. |
+| The JVM restarted | **JVM Restarts** in **Overview** | Back-to-back Full GCs just before the end suggest memory trouble. The log cannot tell a crash from a planned restart. |
 
 This is what growing retention looks like in the **Memory leak** view. The orange points are the heap
-floor: each Full GC leaves more memory in use than the one before, from 772 MB to 2.85 GB in about
-7 hours.
+floor: each Full GC leaves more memory in use than the one before, from 703 MiB to 2.85 GiB in about
+7 hours, while **Metaspace** scales cleanly in MiB in its own panel below.
 
-![The Memory leak view: the heap floor after each Full GC climbs steadily along its trend line while Full GCs come closer together.](docs/images/memory-leak-view.png)
+![The Memory leak view: the heap floor after each Full GC climbs steadily along its trend line while Metaspace plots in its own MiB panel.](docs/images/memory-leak-view.png)
 
 Three habits prevent wrong conclusions:
 
@@ -240,7 +255,7 @@ Three habits prevent wrong conclusions:
    Without Git, install a release from its zip file instead:
 
    ```sh
-   uv tool install https://github.com/axpmonkey/gc-analyze/archive/refs/tags/v7.3.2.zip
+   uv tool install https://github.com/axpmonkey/gc-analyze/archive/refs/tags/v7.4.0.zip
    ```
 
    uv selects a supported Python (3.14 or 3.15) and downloads it if none is installed.
@@ -276,6 +291,18 @@ gc-analyze-gui gc.log
 
 ```sh
 gc-analyze analyze /path/to/gc.log
+```
+
+By default, the terminal shows a concise **triage view** starting with a KPI scorecard (status,
+throughput/worst 5 minutes, latency, post-GC floor, and allocation/promotion), followed by the
+summary, linked story, findings, pause distribution, timeline (with inline bars), and top pauses
+(with log line numbers and judged CPU stall tags). Pass `--full` for every detail table and
+appendix, or `--section` to focus on one chapter (`triage`, `all`, `summary`, `findings`,
+`latency`, `memory`, `config`):
+
+```sh
+gc-analyze analyze /path/to/gc.log --full
+gc-analyze analyze /path/to/gc.log --section memory
 ```
 
 On Windows, quote a path that contains spaces:
@@ -581,6 +608,8 @@ Run `gc-analyze analyze --help` for the same list.
 
 | Option | Purpose | Default |
 |---|---|---|
+| `--full` | Print every detail table and appendix in the terminal (default is triage view) | off |
+| `--section` VIEW | Terminal chapter to show: `triage`, `all`, `summary`, `findings`, `latency`, `memory`, `config` | `triage` |
 | `--output`, `-o` FILE | Write the report as Markdown | |
 | `--brief` | Write a short Markdown summary instead of the full report | |
 | `--html` FILE | Write the report as one web page, with a timeline picture | |
@@ -614,9 +643,11 @@ the JDK in the log: a Java 8 log gets Java 8 documentation and only flags that J
 |---|---|
 | **Status** | The most severe finding. The summary also lists measurements the log could not provide. |
 | **Pauses** | Stop-the-world collections and GC phases by kind, such as Young, Mixed, Full, or Remark. |
-| **P50 / P95 / P99** | Pause durations at the 50th, 95th, and 99th percentiles. P50 is the median; P99 shows the slow end. Check the sample count and the longest pause too. |
+| **P50 / P95 / P99 / P99.9** | Pause durations at the 50th, 95th, 99th, and (when `>= 1,000` pauses) 99.9th percentiles. P50 is the median; P99/P99.9 show the slow tail. Check the sample count and the longest pause too. |
 | **Time in GC pauses / pause share** | Time spent in logged GC pauses, and its share of the time basis named in the summary. |
 | **Worst 1, 5, and 15 minutes** | The stretches with the highest pause share, which show incidents that an average over the whole log hides. |
+| **Top longest pauses** | Slowest individual pauses with heap before/after, old-gen occupancy, log line (`L1234`), and (for pauses with `real >= 0.1 s`) CPU parallelism and stall tags (`high sys`, `off-CPU`). |
+| **Allocation & promotion** | Estimated allocation rate, promotion rate, and promotion share of allocation (when comparable). |
 | **Heap after GC** | Memory in use after a collection. After a young collection, this can include old garbage that has not been collected yet. |
 | **Highest post-Full-GC occupancy** | Memory in use right after a Full GC, as a share of that run's maximum heap when known. |
 | **Full GC streaks** | Heap-pressure Full GCs back to back (3 within 5 minutes by default). A warning when each still frees memory; critical ("memory thrashing") when they free little and leave the heap nearly full. A streak only during JVM start-up (the first 10 minutes of uptime) is information. |
@@ -699,15 +730,15 @@ keep the exit code and read the report.
 | Windows blocks the program | It is not code-signed. Check its SHA-256, then choose **More info** and **Run anyway**. On a managed computer, your IT team may have to allow it. |
 | The window says it could not analyze the log | Read the reason it gives, then check that the file is from a [supported collector](#collectors). |
 | A switch on the timeline is greyed out | The log does not record that data. Hold the pointer over the switch for the reason, and see [Get a useful log](#get-a-useful-log). |
-| **Analyze this range** is greyed out | Zoom in on the timeline first. A log with JVM uptime only has no dates to select a range by; add datestamps to the JVM's logging options. |
+| **Analyze range** is greyed out | Zoom in or use **Select range** on the timeline first. A log with JVM uptime only has no dates to select a range by; set **JVM start time** in **Settings…** or add datestamps to the JVM's logging options. |
 | An exported file has the wrong format | The ending of the file name decides the format: use `.html`, `.md` or `.json`. |
 | uv reports `Git executable not found` | Install Git, or [install from the zip file](#install-the-command). |
 | `gc-analyze` is not found | Run `uv tool update-shell`, then open a new terminal. |
 | `uv` is not found | Open a new terminal, then follow the PATH instructions from the uv installer. |
 | Unsupported format, or no usable GC events | Check that the file is an uncompressed or gzip-compressed text GC log from a collector and JDK in [Supported Java versions and collectors](#supported-java-versions-and-collectors). The error shows samples of lines that were not understood. |
 | Incomplete parse | Review **Parsing Coverage** and its sample lines; missing records can change counts and conclusions. Use `--verbose` for details on each file. |
-| A time window or export needs clock time | Supply `--jvm-start` with the JVM's start time and UTC offset, or use a log with datestamps. |
-| Heap percentages use the committed heap | Supply the maximum heap with `--max-heap`, or include the JVM startup lines that record it. |
+| A time window or export needs clock time | Supply `--jvm-start` in the terminal (or **JVM start time** in **Settings…** in the window) with the JVM's start time and UTC offset, or use a log with datestamps. |
+| Heap percentages use the committed heap | Supply the maximum heap with `--max-heap` in the terminal (or **Max heap** in **Settings…** in the window), or include the JVM startup lines that record it. |
 | The retention trend is not assessed | **Data Notes** and **Post-GC occupancy trend** show which samples were available and why they were not enough. |
 
 ## How accuracy is verified
