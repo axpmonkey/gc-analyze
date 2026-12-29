@@ -98,7 +98,7 @@ def load_file(path: Path, jvm_start: datetime | None, label: str | None) -> Load
         records = parser.parse(window)
         window.read_to_end()
     facts.finish()
-    if parser.gc_type_name == "G1 GC":
+    if parser.gc_type_name == "G1 GC" and not parser.collector_inferred:
         # JDK 17+ G1 logs "Concurrent Mark 1.7ms", worded like CMS, inside the cycle that its
         # "Concurrent Mark Cycle" line already covers: counting both would double the work
         facts.side_records = [
@@ -119,9 +119,10 @@ def load_file(path: Path, jvm_start: datetime | None, label: str | None) -> Load
         for index, record in enumerate(records)
         if record.region_counts and record.region_size_kb is None
     }
-    head_gc_ids = {
-        record.gc_id: index for index, record in enumerate(records[:4]) if record.gc_id is not None
-    }
+    head_gc_ids: dict[int, int] = {}
+    for index, record in enumerate(records[:4]):
+        if record.gc_id is not None:
+            head_gc_ids.setdefault(record.gc_id, index)
     return LoadedFile(
         path=path,
         parser=parser,
@@ -187,6 +188,17 @@ def _apply_segment_region_sizes(
                     region_kb_by_segment.setdefault(
                         next(iter(segments_in_file)), loaded.parser.last_region_size_kb
                     )
+            loaded.parser.region_sizes_by_event_index.clear()
+    # Eventless header-only files may carry Heap Region Size for the adjacent segment.
+    for index, loaded in enumerate(files):
+        if (
+            not loaded.events
+            and isinstance(loaded.parser, UnifiedGCParser)
+            and loaded.parser.last_region_size_kb
+        ):
+            neighbor = next((f.events[0].segment for f in files[index + 1 :] if f.events), None)
+            if neighbor is not None:
+                region_kb_by_segment.setdefault(neighbor, loaded.parser.last_region_size_kb)
     for loaded in files:
         if not loaded.unapplied_regions:
             continue
@@ -202,10 +214,31 @@ def _apply_segment_region_sizes(
             loaded.events = updated
 
 
+def _reconcile_collectors(files: list[LoadedFile]) -> None:
+    """Resolve provisional collector guesses on headerless rotated files against siblings."""
+    by_family: dict[str, set[str]] = {}
+    for loaded in files:
+        if not loaded.parser.collector_inferred:
+            by_family.setdefault(loaded.parser.log_family, set()).add(loaded.parser.gc_type_name)
+    for loaded in files:
+        if loaded.parser.collector_inferred:
+            confirmed = by_family.get(loaded.parser.log_family, set())
+            if len(confirmed) == 1:
+                loaded.parser.gc_type_name = next(iter(confirmed))
+                loaded.parser.collector_inferred = False
+        if loaded.parser.gc_type_name == "G1 GC":
+            loaded.facts.side_records = [
+                record
+                for record in loaded.facts.side_records
+                if record.label != CMS_CONCURRENT_LABEL
+            ]
+
+
 def load_files(paths: list[Path], jvm_start: datetime | None = None) -> list[LoadedFile]:
     """Read, validate, order and segment ``paths`` once (reusable across views)."""
     multiple = len(paths) > 1
     files = [load_file(p, jvm_start, p.name if multiple else None) for p in paths]
+    _reconcile_collectors(files)
     gc_types = {f.parser.gc_type_name for f in files if f.events}
     if len(gc_types) > 1:
         raise ValueError(f"Input files use different collectors: {', '.join(sorted(gc_types))}")
@@ -251,8 +284,21 @@ def run_file_ranges(
         if event.source_file:
             by_file.setdefault(event.source_file, []).append(event)
     ranges: dict[int, list[tuple[LoadedFile, int, int]]] = {}
-    for loaded in files:
+    for file_index, loaded in enumerate(files):
         file_events = by_file.get(str(loaded.path), [])
+        if not file_events:
+            # Attach eventless/header-only files to the next run (else the previous run) so
+            # their startup headers, max heap and side records are not silently dropped.
+            owner = next(
+                (f.events[0].segment for f in files[file_index + 1 :] if f.events),
+                None,
+            ) or next(
+                (f.events[-1].segment for f in reversed(files[:file_index]) if f.events),
+                None,
+            )
+            if owner is not None and loaded.total_lines > 0:
+                ranges.setdefault(owner, []).append((loaded, 0, loaded.total_lines))
+            continue
         previous_line = 0
         starts: list[tuple[int, int]] = []
         for segment, group in groupby(file_events, key=lambda event: event.segment):
@@ -263,10 +309,11 @@ def run_file_ranges(
                 default=first_line,
             )
             start = header - 1
-            # Some VM startup fields immediately precede the collector announcement.
+            # Pre-header startup fields (gc,init, Heap address/region size, Java 8 VM/Memory)
+            # immediately precede the collector/flags announcement.
             if header in loaded.header_line_numbers:
-                gc_init = set(loaded.facts.gc_init_line_numbers)
-                while start > previous_line and start in gc_init:  # line ``start`` is 1-based
+                startup_lines = set(loaded.facts.gc_init_line_numbers)
+                while start > previous_line and start in startup_lines:  # line ``start`` is 1-based
                     start -= 1
             starts.append((segment, start if starts else 0))
             previous_line = run_events[-1].line_number or first_line
@@ -429,6 +476,27 @@ def parse_time_option(value: str | None, option: str, default_tz: tzinfo | None)
     return parsed
 
 
+def _default_tz_for(
+    value: str | None, events: list[GCEvent], all_events: list[GCEvent]
+) -> tzinfo | None:
+    """Choose the log's UTC offset nearest to a naive ISO timestamp (handles DST shifts)."""
+    dated = [e for e in events if e.wall_clock] or [e for e in all_events if e.wall_clock]
+    if not dated:
+        return None
+    if value is not None:
+        try:
+            naive = datetime.fromisoformat(value)
+        except ValueError:
+            return dated[0].timestamp.tzinfo
+        if naive.tzinfo is None:
+            nearest = min(
+                dated,
+                key=lambda e: abs((e.timestamp.replace(tzinfo=None) - naive).total_seconds()),
+            )
+            return nearest.timestamp.tzinfo
+    return dated[0].timestamp.tzinfo
+
+
 def analyze_loaded(
     files: list[LoadedFile],
     *,
@@ -503,11 +571,18 @@ def analyze_loaded(
         includes_tail = last_run in runs and (
             window_end is None or (last_run in observed and window_end >= observed[last_run][1])
         )
+        latest_event_run = max((e.segment for e in window_events), default=None)
+        latest_config_run = (
+            latest_event_run if latest_event_run is not None else max(runs, default=None)
+        )
         summary = build_comprehensive_summary(
             window_events,
             thresholds,
             gc_type=gc_type,
             jvm_heap_config=configs[single_run] if single_run is not None else None,
+            latest_run_heap_config=configs.get(latest_config_run)
+            if latest_config_run is not None
+            else None,
             max_heap_bytes=max_heap_bytes,
             max_heap_from_log_bytes=max_heap_from_log[single_run]
             if single_run is not None
@@ -527,11 +602,8 @@ def analyze_loaded(
         return summary
 
     selected_runs = {event.segment for event in events}
-    log_tz = next((e.timestamp.tzinfo for e in events if e.wall_clock), None) or next(
-        (e.timestamp.tzinfo for e in all_events if e.wall_clock), None
-    )
-    start_dt = parse_time_option(start, "--start", log_tz)
-    end_dt = parse_time_option(end, "--end", log_tz)
+    start_dt = parse_time_option(start, "--start", _default_tz_for(start, events, all_events))
+    end_dt = parse_time_option(end, "--end", _default_tz_for(end, events, all_events))
     if start_dt is not None and end_dt is not None and end_dt <= start_dt:
         raise ValueError("--end must be later than --start")
     window_label: str | None = None
@@ -555,10 +627,8 @@ def analyze_loaded(
             )
             and not any(
                 run in observed
-                and start_dt
-                and end_dt
-                and observed[run][0] <= start_dt
-                and observed[run][1] >= end_dt
+                and (start_dt is None or observed[run][0] <= start_dt < observed[run][1])
+                and (end_dt is None or observed[run][0] < end_dt <= observed[run][1])
                 for run in selected_runs
             )
         ):
@@ -590,7 +660,8 @@ def analyze_loaded(
     restarts, overlapping_runs = find_restarts(
         events_by_run, ranges_by_run, observed, max_heap_by_run, is_g1="G1" in gc_type
     )
-    summary = summarize(events, selected_runs, start_dt, end_dt)
+    ordered_events = sorted(events, key=lambda e: e.timestamp)
+    summary = summarize(ordered_events, selected_runs, start_dt, end_dt)
     if overlapping_runs:
         summary.data_notes.append(overlap_note(overlapping_runs))
     return AnalysisResult(
@@ -599,7 +670,7 @@ def analyze_loaded(
         coverage=coverage,
         all_events=all_events,
         segments=segments,
-        events=sorted(events, key=lambda e: e.timestamp),
+        events=ordered_events,
         segment_label=segment_label,
         summary=summary,
         window_label=window_label,

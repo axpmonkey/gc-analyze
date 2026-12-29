@@ -76,6 +76,29 @@ app = typer.Typer(
 )
 
 
+def _version_callback(value: bool) -> None:
+    if value:
+        console.print(f"gc-analyze {__version__}")
+        raise typer.Exit()
+
+
+@app.callback()
+def main_callback(
+    version: Annotated[
+        bool,
+        typer.Option(
+            "--version",
+            "-V",
+            callback=_version_callback,
+            is_eager=True,
+            help="Show version and exit.",
+        ),
+    ] = False,
+) -> None:
+    """JVM GC log analyzer CLI."""
+    _ = version
+
+
 @app.command()
 def analyze(
     log_files: Annotated[
@@ -258,12 +281,31 @@ def analyze(
         raise typer.BadParameter(
             f"--section must be one of {', '.join(TERMINAL_VIEWS)}. Received {section!r}"
         )
+    input_resolved = {path.resolve() for path in log_files}
+    output_targets: list[tuple[str, Path]] = []
+    for flag_name, target in (
+        ("--output", output),
+        ("--json", None if json_to_stdout else json_output),
+        ("--html", html_output),
+        ("--export-events", export_events_path),
+        ("--profile-output", profile_output),
+    ):
+        if target is None:
+            continue
+        resolved = target.resolve()
+        if resolved in input_resolved:
+            raise typer.BadParameter(f"{flag_name} cannot overwrite input log file: {target}")
+        if any(resolved == prior for _, prior in output_targets) and (
+            not target.exists() or target.is_file()
+        ):
+            raise typer.BadParameter(f"{flag_name} collides with another output file: {target}")
+        output_targets.append((flag_name, resolved))
     terminal_view: TerminalView = "all" if full else TERMINAL_VIEWS[section]
     profiler = cProfile.Profile() if profile else None
 
     try:
         jvm_start_dt = parse_time_option(jvm_start, "--jvm-start", None)
-        max_heap_bytes = parse_size_argument(max_heap) if max_heap else None
+        max_heap_bytes = parse_size_argument(max_heap) if max_heap is not None else None
         policy = DiagnosticThresholds.for_workload(workload)
         overrides: dict[str, float] = {}
         for field, warning, critical, scale in (

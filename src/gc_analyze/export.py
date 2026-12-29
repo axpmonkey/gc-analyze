@@ -57,6 +57,7 @@ def event_record(event: GCEvent, *, host: str | None, max_heap_kb: int | None) -
     template, signature = _event_template_and_signature(event.gc_kind, cause, level)
     ts = _utc_iso_ms(event.timestamp)
     duration_ms = round(event.pause_time_seconds * 1000, 3)
+    duration_text = f"{duration_ms:.3f}".rstrip("0").rstrip(".")
     attrs: dict[str, Any] = {
         "kind": event.gc_kind,
         "cause": event.cause,
@@ -94,7 +95,7 @@ def event_record(event: GCEvent, *, host: str | None, max_heap_kb: int | None) -
         "level": level,
         "thread": None,
         "logger": None,
-        "message": f"GC pause {event.gc_kind} ({cause}) {duration_ms:g} ms",
+        "message": f"GC pause {event.gc_kind} ({cause}) {duration_text} ms",
         "exception": None,
         "stack_signature": None,
         "template": template,
@@ -119,8 +120,9 @@ def export_events(
     def lines() -> Iterator[str]:
         nonlocal written
         for event in events:
+            seg_max = capacities.get(event.segment)
             record = event_record(
-                event, host=host, max_heap_kb=capacities.get(event.segment, max_heap_kb)
+                event, host=host, max_heap_kb=seg_max if seg_max is not None else max_heap_kb
             )
             written += 1
             yield json.dumps(record, ensure_ascii=False) + "\n"

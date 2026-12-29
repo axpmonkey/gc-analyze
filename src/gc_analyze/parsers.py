@@ -14,6 +14,7 @@ Two log families exist:
 
 from __future__ import annotations
 
+import heapq
 import re
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import replace
@@ -33,6 +34,7 @@ class GCParser(Protocol):
 
     gc_type_name: str
     log_family: str  # "legacy" or "unified"
+    collector_inferred: bool
 
     def parse(self, log_lines: LineSource) -> list[PauseRecord]:
         """Parse log lines (a list, any iterable, or a shared ``LineWindow``)."""
@@ -237,7 +239,7 @@ def read_legacy_record(window: LineWindow, start: int, offset: int = 0) -> tuple
         if following is None:
             break
         nxt = following.rstrip("\r\n")
-        if LEGACY_RECORD_START.match(nxt):
+        if legacy_record_offset(nxt) is not None:
             break
         index += 1
         parts.append(nxt)
@@ -248,7 +250,7 @@ def read_legacy_record(window: LineWindow, start: int, offset: int = 0) -> tuple
 def iter_legacy_records(log_lines: LineSource) -> Iterator[tuple[int, int, str]]:
     """Yield (first_line_index, last_line_index, cleaned_text) for each legacy GC record."""
     window = as_window(log_lines)
-    index = 0
+    index = window.first_index
     while (line := window.get(index)) is not None:
         offset = legacy_record_offset(line.rstrip("\r\n"))
         if offset is None:
@@ -316,13 +318,16 @@ def legacy_record_without_inserted_text(text: str, parses: Callable[[str], bool]
     if "secs]" not in text:
         return None
     resumes = [match.start() for match in _GC_TEXT_RESUMES.finditer(text)]
-    cuts = sorted(
-        (end - start, start, end)
-        for end in resumes
-        for start in range(1, end)
-        if text[start - 1] in _INSERTION_STARTS_AFTER
+    cuts = heapq.nsmallest(
+        MAX_INSERTION_CANDIDATES,
+        (
+            (end - start, start, end)
+            for end in resumes
+            for start in range(1, end)
+            if text[start - 1] in _INSERTION_STARTS_AFTER
+        ),
     )
-    for _, start, end in cuts[:MAX_INSERTION_CANDIDATES]:
+    for _, start, end in cuts:
         candidate = text[:start] + text[end:]
         if parses(candidate):
             return candidate
@@ -365,6 +370,7 @@ LEGACY_HEAP_ONLY_RE: re.Pattern[str] = re.compile(
 class _LegacyParserBase:
     log_family: str = "legacy"
     gc_type_name: str = ""
+    collector_inferred: bool = False
 
     def parse(self, log_lines: LineSource) -> list[PauseRecord]:
         """Parse every legacy record."""
@@ -473,8 +479,9 @@ class GenerationalGCParser(_LegacyParserBase):
     is reported as a Full GC with the failure flag set.
     """
 
-    def __init__(self, gc_type_name: str = "CMS GC") -> None:
+    def __init__(self, gc_type_name: str = "CMS GC", *, inferred: bool = False) -> None:
         self.gc_type_name = gc_type_name
+        self.collector_inferred = inferred
 
     RECORD_RE: re.Pattern[str] = re.compile(
         rf"^\[(?P<full>Full GC|GC){_CAUSE}\s*"
@@ -574,9 +581,10 @@ class G1LegacyGCParser:
 
     gc_type_name: str = "G1 GC"
     log_family: str = "legacy"
+    collector_inferred: bool = False
 
     PAUSE_RE: re.Pattern[str] = re.compile(
-        rf"^\[GC pause\s*(?P<tags>(?:{PAREN_GROUP}\s*)+)"
+        rf"^\[GC pause\s*(?P<tags>(?:{PAREN_GROUP}\s*)+)(?P<evac>--)?\s*"
         rf"(?:(?P<hb>{SIZE})->(?P<ha>{SIZE})\((?P<ht>{SIZE})\))?,?\s+"
         rf"(?P<pause>{DEC})\s+secs\]"
     )
@@ -605,7 +613,7 @@ class G1LegacyGCParser:
         pending: PauseRecord | None = None  # header seen, waiting for its detail line
         record_end = -1  # last line of the latest record; its continuation lines follow
 
-        for index, line in enumerate(window):
+        for index, line in window.iter_indexed():
             offset = legacy_record_offset(line.rstrip("\r\n")) if index > record_end else None
             if offset is not None:
                 pending = None  # never attach a new record's details to an earlier pause
@@ -639,8 +647,15 @@ class G1LegacyGCParser:
         timestamp, uptime, rest = _legacy_stamp(text)
         if match := self.PAUSE_RE.match(rest):
             tags = paren_contents(match.group("tags"))
-            cause = tags[0] if tags else None
-            to_space = any(tag.startswith("to-space") for tag in tags)
+            cause_tags = [
+                tag
+                for tag in tags
+                if tag not in {"young", "mixed", "initial-mark"} and not tag.startswith("to-space")
+            ]
+            cause = cause_tags[0] if cause_tags else None
+            to_space = match.group("evac") is not None or any(
+                tag.startswith("to-space") for tag in tags
+            )
             event = PauseRecord(
                 timestamp=timestamp,
                 uptime=uptime,
@@ -861,7 +876,7 @@ UNIFIED_REGION_SIZE_RE: re.Pattern[str] = re.compile(
 # Cleanup after Remark) detaches the prior finished pause so later gc,cpu / gc,heap lines
 # cannot overwrite it.
 _UNIFIED_PHASE_START_RE: re.Pattern[str] = re.compile(
-    r"^GC\((?P<gc_id>\d+)\)\s+(?:Concurrent\b|Pause\b)"
+    r"^GC\((?P<gc_id>\d+)\)\s+(?:Concurrent(?!\s+Mode\s+Failure\b)\b|Pause\b)"
 )
 UNIFIED_REGION_COUNTS_RE: re.Pattern[str] = re.compile(
     r"^GC\((?P<gc_id>\d+)\)\s+(?P<region>Eden|Survivor|Old|Archive|Humongous) regions:\s+"
@@ -879,6 +894,10 @@ UNIFIED_METASPACE_RE: re.Pattern[str] = re.compile(
     r"^GC\((?P<gc_id>\d+)\)\s+Metaspace:\s+(?P<mb>\d+)K(?:\(\d+K\))?->(?P<ma>\d+)K\((?P<mt>\d+)K\)"
 )
 UNIFIED_TO_SPACE_RE: re.Pattern[str] = re.compile(r"^GC\((?P<gc_id>\d+)\)\s+To-space exhausted")
+UNIFIED_PROMOTION_FAILED_RE: re.Pattern[str] = re.compile(
+    r"^GC\((?P<gc_id>\d+)\)\s+Promotion failed\b"
+)
+UNIFIED_CMF_RE: re.Pattern[str] = re.compile(r"^GC\((?P<gc_id>\d+)\)\s+Concurrent Mode Failure\b")
 UNIFIED_CPU_RE: re.Pattern[str] = re.compile(
     rf"^GC\((?P<gc_id>\d+)\)\s+User=(?P<user>{DEC})s Sys=(?P<sys>{DEC})s Real=(?P<real>{DEC})s"
 )
@@ -895,8 +914,9 @@ class UnifiedGCParser:
 
     log_family: str = "unified"
 
-    def __init__(self, gc_type_name: str = "G1 GC") -> None:
+    def __init__(self, gc_type_name: str = "G1 GC", *, inferred: bool = False) -> None:
         self.gc_type_name = gc_type_name
+        self.collector_inferred = inferred
         self.last_region_size_kb: int | None = None
         # Region sizes seen per local run inside this file (0-based run index -> KB)
         self.region_sizes_by_event_index: list[tuple[int, int]] = []
@@ -913,7 +933,10 @@ class UnifiedGCParser:
         restarts = RestartDetector()
         self.region_sizes_by_event_index = []
 
-        for index, line in enumerate(log_lines):
+        indexed = (
+            log_lines.iter_indexed() if isinstance(log_lines, LineWindow) else enumerate(log_lines)
+        )
+        for index, line in indexed:
             if not line.startswith("["):
                 continue
             text = line.rstrip("\r\n")
@@ -962,10 +985,23 @@ class UnifiedGCParser:
             detail = unified_detail(message, region_size_kb)
             if detail is None:
                 continue
-            gc_id, apply, may_precede_pause = detail
-            if gc_id in by_id:
+            gc_id, apply, may_precede_pause, already_populated = detail
+            shared_id_phase = gc_id in by_id and by_id[gc_id].gc_kind in (
+                "Initial Mark",
+                "Remark",
+                "Cleanup",
+            )
+            if gc_id in by_id and (
+                not may_precede_pause
+                or (
+                    not already_populated(by_id[gc_id])
+                    and (not shared_id_phase or by_id[gc_id].cpu_real is None)
+                )
+            ):
                 apply(by_id[gc_id])
             elif may_precede_pause:
+                if gc_id in by_id:
+                    by_id.pop(gc_id, None)
                 pending.setdefault(gc_id, []).append(apply)
 
         self.last_region_size_kb = region_size_kb
@@ -1024,13 +1060,17 @@ class UnifiedGCParser:
 
 
 type DetailUpdate = Callable[[PauseRecord], None]
+type DetailPopulated = Callable[[PauseRecord], bool]
+
+
+def _never_populated(_event: PauseRecord) -> bool:
+    return False
 
 
 def unified_detail(
     message: str, region_size_kb: int | None
-) -> tuple[int, DetailUpdate, bool] | None:
-    """(GC id, how to apply it, whether it may precede its pause line) for a unified per-GC
-    detail line, or None for other lines.
+) -> tuple[int, DetailUpdate, bool, DetailPopulated] | None:
+    """(GC id, updater, may_precede_pause, already_populated) for a unified per-GC detail line.
 
     Heap, region and metaspace lines are written before the pause line that carries the
     duration; CPU times always follow it, so one without its pause is never held for later.
@@ -1046,7 +1086,12 @@ def unified_detail(
                 event.region_counts[f"{name}_total"] = int(total)
             event.region_size_kb = region_size_kb
 
-        return int(m.group("gc_id")), apply_regions, True
+        return (
+            int(m.group("gc_id")),
+            apply_regions,
+            True,
+            lambda event: f"{name}_after" in event.region_counts,
+        )
     if m := UNIFIED_GENERATION_RE.match(message):
         young = m.group("gen") in YOUNG_GENERATIONS
         sizes = int(m.group("before")), int(m.group("after")), int(m.group("total"))
@@ -1061,20 +1106,44 @@ def unified_detail(
             else:
                 event.old_before, event.old_after, event.old_total = sizes
 
-        return int(m.group("gc_id")), apply_generation, True
+        return (
+            int(m.group("gc_id")),
+            apply_generation,
+            True,
+            (lambda event: event.young_after is not None)
+            if young
+            else (lambda event: event.old_after is not None),
+        )
     if m := UNIFIED_METASPACE_RE.match(message):
         metaspace = int(m.group("mb")), int(m.group("ma"))
 
         def apply_metaspace(event: PauseRecord) -> None:
             event.metaspace_before, event.metaspace_after = metaspace
 
-        return int(m.group("gc_id")), apply_metaspace, True
+        return (
+            int(m.group("gc_id")),
+            apply_metaspace,
+            True,
+            lambda event: event.metaspace_after is not None,
+        )
     if m := UNIFIED_TO_SPACE_RE.match(message):
 
         def apply_to_space(event: PauseRecord) -> None:
             event.to_space_exhausted = event.evacuation_failed = True
 
-        return int(m.group("gc_id")), apply_to_space, True
+        return int(m.group("gc_id")), apply_to_space, True, _never_populated
+    if m := UNIFIED_PROMOTION_FAILED_RE.match(message):
+
+        def apply_promotion_failed(event: PauseRecord) -> None:
+            event.promotion_failed = True
+
+        return int(m.group("gc_id")), apply_promotion_failed, True, _never_populated
+    if m := UNIFIED_CMF_RE.match(message):
+
+        def apply_cmf(event: PauseRecord) -> None:
+            event.concurrent_mode_failure = True
+
+        return int(m.group("gc_id")), apply_cmf, True, _never_populated
     if m := UNIFIED_CPU_RE.match(message):
         cpu = to_float(m.group("user")), to_float(m.group("sys")), to_float(m.group("real"))
 
@@ -1082,7 +1151,7 @@ def unified_detail(
             if event.cpu_real is None:
                 event.cpu_user, event.cpu_sys, event.cpu_real = cpu
 
-        return int(m.group("gc_id")), apply_cpu, False
+        return int(m.group("gc_id")), apply_cpu, False, _never_populated
     return None
 
 
@@ -1138,6 +1207,19 @@ def apply_pending_details_to_event(
         apply(scratch)
     if scratch.region_counts:
         region_counts_out.update(scratch.region_counts)
+    old_after = scratch.old_after if scratch.old_after is not None else event.old_after_kb
+    old_total = scratch.old_total if scratch.old_total is not None else event.old_total_kb
+    old_used_pct = event.old_used_percentage
+    inconsistencies = list(event.data_inconsistencies)
+    if old_total and old_total > 0 and old_after is not None:
+        if old_after > old_total:
+            if OLD_AFTER_ABOVE_CAPACITY not in inconsistencies:
+                inconsistencies.append(OLD_AFTER_ABOVE_CAPACITY)
+            old_used_pct = None
+        else:
+            old_used_pct = old_after / old_total * 100
+    to_space = event.to_space_exhausted or scratch.to_space_exhausted
+    evac_reason = event.evacuation_failure_reason or ("Allocation" if to_space else None)
     return replace(
         event,
         young_before_kb=scratch.young_before
@@ -1160,16 +1242,21 @@ def apply_pending_details_to_event(
         if scratch.survivor_after is not None
         else event.survivor_after_kb,
         old_before_kb=scratch.old_before if scratch.old_before is not None else event.old_before_kb,
-        old_after_kb=scratch.old_after if scratch.old_after is not None else event.old_after_kb,
-        old_total_kb=scratch.old_total if scratch.old_total is not None else event.old_total_kb,
+        old_after_kb=old_after if old_after is not None else event.old_after_kb,
+        old_total_kb=old_total,
+        old_used_percentage=old_used_pct,
         metaspace_before_kb=scratch.metaspace_before
         if scratch.metaspace_before is not None
         else event.metaspace_before_kb,
         metaspace_after_kb=scratch.metaspace_after
         if scratch.metaspace_after is not None
         else event.metaspace_after_kb,
-        to_space_exhausted=event.to_space_exhausted or scratch.to_space_exhausted,
+        to_space_exhausted=to_space,
         evacuation_failed=event.evacuation_failed or scratch.evacuation_failed,
+        evacuation_failure_reason=evac_reason,
+        promotion_failed=event.promotion_failed or scratch.promotion_failed,
+        concurrent_mode_failure=event.concurrent_mode_failure or scratch.concurrent_mode_failure,
+        data_inconsistencies=tuple(inconsistencies),
     )
 
 
@@ -1417,19 +1504,40 @@ def _detect_unified_parser(sample_lines: list[str]) -> GCParser:
                 raise _unsupported(UNIFIED_UNSUPPORTED_COLLECTORS[name], f' (found "Using {name}")')
             return UnifiedGCParser(UNIFIED_SUPPORTED_COLLECTORS[name])
 
-    # No "Using ..." header (e.g. a rotated file): infer from content
+    # No "Using ..." header (e.g. a rotated file): infer from GC-context content only
     sample = "".join(sample_lines)
-    if "PSYoungGen" in sample or "ParOldGen" in sample:
+    if "PSYoungGen" in sample or "ParOldGen" in sample or "PSOldGen" in sample:
         return UnifiedGCParser("Parallel GC")
     if "DefNew" in sample or "Tenured" in sample:
         return UnifiedGCParser("Serial GC")
-    if "ParNew" in sample or "CMS" in sample:
+    if (
+        "ParNew" in sample
+        or "CMS:" in sample
+        or "Concurrent Sweep" in sample
+        or "Concurrent Mode Failure" in sample
+    ):
         return UnifiedGCParser("CMS GC")
     if "Pause Mark Start" in sample or "Garbage Collection (" in sample:
         raise _unsupported("ZGC")
     if "Pause Init Mark" in sample or "Pause Final Mark" in sample:
         raise _unsupported("Shenandoah")
-    return UnifiedGCParser("G1 GC")  # G1 is the JDK 9+ default collector
+    g1_markers = (
+        "G1 Evacuation",
+        "G1 Compaction",
+        "G1 Humongous",
+        "G1 Preventive",
+        "Eden regions:",
+        "Heap region size:",
+        "Heap Region Size:",
+        "Concurrent Cycle",
+        "Concurrent Mark Cycle",
+        "Pause Mixed",
+        "(Mixed)",
+    )
+    has_g1_marker = any(marker in sample for marker in g1_markers)
+    # G1 is the JDK 9+ default collector, but headerless logs without G1-specific tokens are
+    # provisional so sibling rotated files that name Parallel/Serial/CMS can override them.
+    return UnifiedGCParser("G1 GC", inferred=not has_g1_marker)
 
 
 def _legacy_parser(name: str) -> GCParser:
@@ -1444,6 +1552,8 @@ DETECTION_SAMPLE_LINES = 400
 # Extended lookahead for application-interleaved logs (e.g. catalina.out) with long startup
 # banners, kept below reader.WINDOW_LINES so line 0 stays in the shared LineWindow.
 DETECTION_EXTENDED_LINES = WINDOW_LINES - 64
+# Maximum lines scanned when searching past very long application startup banners
+DETECTION_MAX_SCAN_LINES = 200_000
 
 
 def _detect_from_sample(sample_lines: list[str]) -> GCParser | None:
@@ -1457,7 +1567,7 @@ def _detect_from_sample(sample_lines: list[str]) -> GCParser | None:
                     return _legacy_parser(name)
 
     sample = "".join(sample_lines)
-    if "PSYoungGen" in sample or "ParOldGen" in sample:
+    if "PSYoungGen" in sample or "ParOldGen" in sample or "PSOldGen" in sample:
         return ParallelGCParser()
     if any(p in sample for p in ("[GC pause", "G1 Evacuation", "[GC remark", "G1Ergonomics")):
         return G1LegacyGCParser()
@@ -1469,7 +1579,7 @@ def _detect_from_sample(sample_lines: list[str]) -> GCParser | None:
         return GenerationalGCParser("Serial GC")
     if any(LEGACY_HEAP_ONLY_RE.match(_legacy_stamp(line)[2]) for line in sample_lines):
         # -XX:+PrintGC only: collector unknown, heap transitions still parse
-        return GenerationalGCParser("Unknown collector (-XX:+PrintGC only)")
+        return GenerationalGCParser("Unknown collector (-XX:+PrintGC only)", inferred=True)
     return None
 
 
@@ -1484,6 +1594,14 @@ def detect_gc_type_and_create_parser(log_lines: LineSource) -> GCParser:
         extended = sample_lines + window.range(DETECTION_SAMPLE_LINES, DETECTION_EXTENDED_LINES)
         if (parser := _detect_from_sample(extended)) is not None:
             return parser
+        offset = DETECTION_EXTENDED_LINES
+        while offset < DETECTION_MAX_SCAN_LINES:
+            chunk = window.range(offset, offset + DETECTION_SAMPLE_LINES)
+            if not chunk:
+                break
+            if (parser := _detect_from_sample(chunk)) is not None:
+                return parser
+            offset += len(chunk)
     raise ValueError(f"Unsupported or unrecognized GC log format. {SUPPORTED_FORMATS_TEXT}")
 
 

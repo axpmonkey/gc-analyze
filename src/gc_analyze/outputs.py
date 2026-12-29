@@ -90,6 +90,9 @@ class AnalysisReport:
     findings: list[Finding]
     sections: list[Section]
     kpi_cards: list[KpiCard] = field(default_factory=list[KpiCard])
+    diagnosis: str | None = None
+    story: Story | None = None
+    _story_computed: bool = False
 
     @property
     def exit_code(self) -> int:
@@ -100,6 +103,16 @@ class AnalysisReport:
         """The report as data."""
         result = self.result
         status = report_status(self.findings, result.coverage.unparsed_percentage)
+        diagnosis = (
+            self.diagnosis
+            if self.diagnosis is not None
+            else build_diagnosis(result.summary, self.findings, result.coverage)
+        )
+        story = (
+            self.story
+            if self._story_computed
+            else build_story(result.summary, self.findings, result.events)
+        )
         return ReportDocument(
             inputs=[str(loaded.path) for loaded in result.files],
             gc_type=result.gc_type,
@@ -107,8 +120,8 @@ class AnalysisReport:
             window_label=result.window_label,
             status=status,
             exit_code=self.exit_code,
-            diagnosis=build_diagnosis(result.summary, self.findings, result.coverage),
-            story=build_story(result.summary, self.findings, result.events),
+            diagnosis=diagnosis,
+            story=story,
             findings=self.findings,
             summary=result.summary,
             comparison_label=result.comparison_label,
@@ -161,9 +174,14 @@ def build_report(result: AnalysisResult) -> AnalysisReport:
         inputs=[str(loaded.path) for loaded in result.files],
         findings=findings,
     )
+    story = build_story(summary, findings, result.events)
+    diagnosis = build_diagnosis(summary, findings, result.coverage)
     return AnalysisReport(
         result=result,
         findings=findings,
         sections=build_sections(context),
         kpi_cards=build_kpi_cards(context),
+        diagnosis=diagnosis,
+        story=story,
+        _story_computed=True,
     )

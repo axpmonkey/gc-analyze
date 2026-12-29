@@ -32,6 +32,8 @@ MIN_DIFFERENCE_SECONDS = 0.05
 def find_change_point(values: list[float]) -> tuple[int, float]:
     """Pettitt's test: (first index after the most likely change, approximate p-value)."""
     count = len(values)
+    if count < 2:
+        return 0, 1.0
     best_index, best_statistic, statistic = 0, 0, 0
     for index, value in enumerate(values[:-1]):
         statistic += sum((value > other) - (value < other) for other in values)

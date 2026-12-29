@@ -50,6 +50,11 @@ class LineWindow:
         self._on_line = on_line
 
     @property
+    def first_index(self) -> int:
+        """0-based index of the oldest line currently retained in the window."""
+        return self._first
+
+    @property
     def lines_read(self) -> int:
         """How many lines have been read from the source so far."""
         return self._count
@@ -95,11 +100,16 @@ class LineWindow:
             lines.append(line)
         return lines
 
-    def __iter__(self) -> Iterator[str]:
-        index = 0
+    def iter_indexed(self, start: int | None = None) -> Iterator[tuple[int, str]]:
+        """Yield ``(0-based index, line)`` starting from ``start`` (default: oldest kept)."""
+        index = self._first if start is None else start
         while (line := self.get(index)) is not None:
-            yield line
+            yield index, line
             index += 1
+
+    def __iter__(self) -> Iterator[str]:
+        for _, line in self.iter_indexed():
+            yield line
 
     def read_to_end(self) -> int:
         """Read (and hand to ``on_line``) every remaining line; return the line count."""

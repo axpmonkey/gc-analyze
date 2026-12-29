@@ -52,9 +52,21 @@ def normalize_event(
     uptime = record.uptime
     wall_clock = True
     tz_source: str | None
+    inconsistencies = list(record.data_inconsistencies)
     if timestamp_str:
-        timestamp = parse_log_timestamp(timestamp_str)
-        tz_source = "in-line" if timestamp_has_offset(timestamp_str) else "assumed:UTC"
+        try:
+            timestamp = parse_log_timestamp(timestamp_str)
+            tz_source = "in-line" if timestamp_has_offset(timestamp_str) else "assumed:UTC"
+        except ValueError:
+            inconsistencies.append("unreadable timestamp")
+            timestamp_str = None
+            if jvm_start is not None and uptime is not None:
+                timestamp = jvm_start + timedelta(seconds=uptime)
+                tz_source = f"cli:{jvm_start.isoformat()}"
+            else:
+                timestamp = UPTIME_EPOCH + timedelta(seconds=uptime or 0.0)
+                wall_clock = False
+                tz_source = None
     elif jvm_start is not None and uptime is not None:
         timestamp = jvm_start + timedelta(seconds=uptime)
         tz_source = f"cli:{jvm_start.isoformat()}"
@@ -65,7 +77,6 @@ def normalize_event(
 
     # Values that cannot all be true are reported and left out of the statistics they would
     # distort; they are never clamped into plausible-looking numbers.
-    inconsistencies = list(record.data_inconsistencies)
     heap_total = record.heap_total or 0
     has_heap = heap_total > 0
     if has_heap and (record.heap_after or 0) > heap_total:
@@ -131,6 +142,7 @@ def normalize_event(
         line_number=line_index + 1 if line_index is not None else None,
         data_inconsistencies=tuple(inconsistencies),
         pid=record.pid,
+        gc_id=record.gc_id,
     )
 
 

@@ -9,7 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..analysis import COLLECTING_KINDS, classify_cpu_stall, format_duration, format_size_kb
-from ..models import GCEvent
+from ..events import OLD_AFTER_ABOVE_CAPACITY
+from ..models import GCEvent, SideRecord
 from ..reader import read_lines_at
 
 # Range widths offered first for the pause histogram: the smallest giving at most this many
@@ -230,7 +231,12 @@ def space_sizes(
             None,
             None if is_g1 else _largest(events, lambda e: e.old_total_kb),
             _largest(events, lambda e: e.old_before_kb),
-            _largest(in_collections, lambda e: e.old_after_kb),
+            _largest(
+                in_collections,
+                lambda e: (
+                    None if OLD_AFTER_ABOVE_CAPACITY in e.data_inconsistencies else e.old_after_kb
+                ),
+            ),
         ),
         SpaceSizes(
             "Humongous",
@@ -244,7 +250,7 @@ def space_sizes(
             max_metaspace_kb,
             None,
             _largest(events, lambda e: e.metaspace_before_kb),
-            _largest(in_collections, lambda e: e.metaspace_after_kb),
+            _largest(events, lambda e: e.metaspace_after_kb),
         ),
     ]
     return [row for row in rows if (row.peak_before_kb, row.peak_after_kb) != (None, None)]
@@ -324,6 +330,49 @@ def format_event_details(event: GCEvent) -> str:
     return "\n".join(parts)
 
 
+def read_log_context_at(
+    source_file: str | None,
+    line_number: int | None,
+    *,
+    before: int = LOG_CONTEXT_BEFORE,
+    after: int = LOG_CONTEXT_AFTER,
+) -> str:
+    """Raw GC log lines around ``line_number`` (1-based) in ``source_file``."""
+    if not source_file or line_number is None:
+        return "Source line location unavailable for this record."
+    path = Path(source_file)
+    if not path.exists():
+        return f"Log file is no longer available at {path}."
+    target_zero = max(0, line_number - 1)
+    start = max(0, target_zero - before)
+    wanted = range(start, target_zero + after + 1)
+    try:
+        lines = read_lines_at(path, wanted)
+    except OSError as exc:
+        return f"Could not read {path.name}: {exc}"
+    if not lines:
+        return f"Line {line_number} not found in {path.name}."
+    width = len(str(max(lines) + 1))
+    formatted = [
+        f"{'▶' if idx == target_zero else ' '} {idx + 1:>{width}} | {text.rstrip()}"
+        for idx, text in sorted(lines.items())
+    ]
+    return f"{path.name} (line {line_number:,})\n" + "\n".join(formatted)
+
+
+def format_safepoint_details(record: SideRecord) -> str:
+    """Compact summary of a non-GC safepoint record."""
+    op = record.operation or "non-GC safepoint"
+    parts = [f"Non-GC safepoint ({op})  ·  {format_duration(record.seconds)}"]
+    if record.when:
+        parts.append(f"When: {record.when}")
+    if record.stopping_seconds is not None:
+        parts.append(f"Time to reach safepoint: {format_duration(record.stopping_seconds)}")
+    if record.at_safepoint_seconds is not None:
+        parts.append(f"Time at safepoint: {format_duration(record.at_safepoint_seconds)}")
+    return "\n".join(parts)
+
+
 def read_event_log_context(
     event: GCEvent,
     *,
@@ -333,21 +382,4 @@ def read_event_log_context(
     """Raw GC log lines around ``event.line_number`` for direct verification."""
     if not event.source_file or event.line_number is None:
         return "Source line location unavailable for this pause."
-    path = Path(event.source_file)
-    if not path.exists():
-        return f"Log file is no longer available at {path}."
-    target_zero = max(0, event.line_number - 1)
-    start = max(0, target_zero - before)
-    wanted = range(start, target_zero + after + 1)
-    try:
-        lines = read_lines_at(path, wanted)
-    except OSError as exc:
-        return f"Could not read {path.name}: {exc}"
-    if not lines:
-        return f"Line {event.line_number} not found in {path.name}."
-    width = len(str(max(lines) + 1))
-    formatted = [
-        f"{'▶' if idx == target_zero else ' '} {idx + 1:>{width}} | {text.rstrip()}"
-        for idx, text in sorted(lines.items())
-    ]
-    return f"{path.name} (line {event.line_number:,})\n" + "\n".join(formatted)
+    return read_log_context_at(event.source_file, event.line_number, before=before, after=after)

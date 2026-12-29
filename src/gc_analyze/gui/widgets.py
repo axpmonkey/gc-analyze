@@ -52,15 +52,17 @@ class RowsModel[Row](QAbstractTableModel):
             return
         column, order = self._sorted_by
         key = self._columns[column].sort_key
-        known = [row for row in self.rows if key(row) is not None]
-        missing = [row for row in self.rows if key(row) is None]
-
-        def comparable(row: Row) -> tuple[float, str]:
+        known: list[tuple[tuple[float, str], Row]] = []
+        missing: list[Row] = []
+        for row in self.rows:
             value = key(row)
-            return (0.0, value.casefold()) if isinstance(value, str) else (value or 0.0, "")
-
-        known.sort(key=comparable, reverse=order == Qt.SortOrder.DescendingOrder)
-        self.rows = known + missing  # rows without a value stay last either way
+            if value is None:
+                missing.append(row)
+            else:
+                sort_val = (0.0, value.casefold()) if isinstance(value, str) else (value, "")
+                known.append((sort_val, row))
+        known.sort(key=lambda item: item[0], reverse=order == Qt.SortOrder.DescendingOrder)
+        self.rows = [row for _, row in known] + missing  # rows without a value stay last either way
 
     @override
     def sort(self, column: int, order: Qt.SortOrder = Qt.SortOrder.AscendingOrder, /) -> None:
@@ -138,11 +140,27 @@ class BarList(QWidget):
         super().__init__()
         self.bars: list[Bar] = []
         self._color = color
+        self._largest = 1.0
+        self._widest_label = 0
+        self._widest_text = 0
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
     def set_bars(self, bars: list[Bar], color: str) -> None:
         """Show ``bars``, top to bottom."""
         self.bars, self._color = bars, color
+        self._largest = max((max(bar.value, bar.track or 0.0) for bar in bars), default=1.0) or 1.0
+        metrics = self.fontMetrics()
+        if len(bars) > 200:
+            step = (len(bars) - 1) / 199
+            sample = [bars[round(i * step)] for i in range(200)]
+        else:
+            sample = bars
+        self._widest_label = (
+            max((metrics.horizontalAdvance(bar.label) for bar in sample), default=0) + 4
+        )
+        self._widest_text = (
+            max((metrics.horizontalAdvance(bar.text) for bar in sample), default=0) + 4
+        )
         self.updateGeometry()
         self.update()
 
@@ -167,16 +185,13 @@ class BarList(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         metrics = self.fontMetrics()
-        # Measure visible rows (plus a bounded sample) so tens of thousands of histogram bars
-        # stay responsive on repaint and scroll.
-        measured = visible_bars if len(self.bars) > 200 else self.bars
-        widest_label = max(metrics.horizontalAdvance(bar.label) for bar in measured) + 4
-        text_width = max(metrics.horizontalAdvance(bar.text) for bar in measured) + 4
+        widest_label = self._widest_label
+        text_width = self._widest_text
         label_cap = max(40, (self.width() - text_width - 3 * self.GAP - 20) // 2)
         label_width = min(widest_label, self.width() * 2 // 5, label_cap)
         left = label_width + self.GAP
         room = max(8, self.width() - left - text_width - 2 * self.GAP)
-        largest = max(max(bar.value, bar.track or 0.0) for bar in self.bars) or 1.0
+        largest = self._largest
         ink = self.palette().color(QPalette.ColorRole.WindowText)
         fill = QColor(self._color)
         pale = QColor(self._color)

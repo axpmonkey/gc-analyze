@@ -25,6 +25,7 @@ from .analysis import (
     MIN_PAUSES_FOR_P999,
     classify_cpu_stall,
     cleaned_floors,
+    comparable_floors,
     cpu_parallelism,
     describe_floor_step,
     describe_time_to_capacity,
@@ -220,7 +221,9 @@ class ReportContext:
 
 
 def format_seconds(seconds: float) -> str:
-    """Seconds for display: '123 ms', '72.0s (1.2m)'."""
+    """Seconds for display: '0 ms', '123 ms', '72.0s (1.2m)'."""
+    if seconds == 0:
+        return "0 ms"
     if seconds < 1:
         return format_short_pause(seconds)
     if seconds > 60:
@@ -383,9 +386,11 @@ def build_kpi_cards(ctx: ReportContext) -> list[KpiCard]:
     # Live-set / Floor card
     trend = summary.floor_trend
     heap = summary.heap
-    cleaned = cleaned_floors(trend)
-    if cleaned:
-        latest_floor = cleaned[-1]
+    active_floors = trend.active_trend_floors
+    comparable = comparable_floors(trend)
+    shown_floors = active_floors or comparable
+    if shown_floors:
+        latest_floor = shown_floors[-1]
         pct_text = (
             f" ({latest_floor.pct_of_capacity:.0f}%)"
             if latest_floor.pct_of_capacity is not None
@@ -397,16 +402,30 @@ def build_kpi_cards(ctx: ReportContext) -> list[KpiCard]:
         elif trend.step_change is not None:
             floor_detail = "Step increase detected"
         else:
-            floor_detail = f"{len(cleaned)} post-GC floor{'s' if len(cleaned) != 1 else ''}"
+            count = len(shown_floors)
+            floor_detail = f"{count} post-GC floor{'s' if count != 1 else ''}"
+        peak_pressure = max(
+            (
+                pct
+                for pct in (
+                    *(f.pct_of_capacity for f in comparable),
+                    latest_floor.pct_of_capacity,
+                    summary.peak_post_full_old.pct_of_capacity
+                    if summary.peak_post_full_old is not None
+                    else None,
+                )
+                if pct is not None
+            ),
+            default=None,
+        )
         floor_style: Style = ""
         if (
-            latest_floor.pct_of_capacity is not None
-            and latest_floor.pct_of_capacity > summary.thresholds.heap_critical_percentage
+            peak_pressure is not None
+            and peak_pressure > summary.thresholds.heap_critical_percentage
         ):
             floor_style = "critical"
         elif summary.leak.verdict in ("growing", "step_change", "full") or (
-            latest_floor.pct_of_capacity is not None
-            and latest_floor.pct_of_capacity > summary.thresholds.heap_warning_percentage
+            peak_pressure is not None and peak_pressure > summary.thresholds.heap_warning_percentage
         ):
             floor_style = "warning"
         cards.append(
@@ -416,7 +435,8 @@ def build_kpi_cards(ctx: ReportContext) -> list[KpiCard]:
         )
     elif heap.events_with_heap_data:
         basis = "max" if heap.max_heap_known else "committed"
-        pct = f" ({heap.peak_after_gc_pct:.0f}% {basis})" if not heap.exceeds_max_heap else ""
+        show_pct = not heap.exceeds_max_heap and len(summary.max_heap_by_segment) <= 1
+        pct = f" ({heap.peak_after_gc_pct:.0f}% {basis})" if show_pct else ""
         cards.append(
             KpiCard(
                 label="Peak After GC",
@@ -589,14 +609,21 @@ def _fullest_cleaned_floor(summary: GCSummary, events: list[GCEvent] | None = No
     """Highest occupancy right after a collection that cleans the old generation."""
     if events and summary.jvm_run_count > 1:
         candidates: list[tuple[float, GCEvent]] = []
+        warmup_seconds = summary.thresholds.warmup_seconds
         for event in events:
             if event.gc_kind != "Full" or not event.has_heap_data:
                 continue
             cap = summary.max_heap_by_segment.get(event.segment)
             if cap and event.heap_after_kb <= cap:
                 candidates.append((event.heap_after_kb / cap * 100, event))
-        if candidates:
-            pct, fullest_event = max(candidates, key=lambda item: item[0])
+        post_warmup = [
+            item
+            for item in candidates
+            if item[1].uptime_seconds is None or item[1].uptime_seconds >= warmup_seconds
+        ]
+        pool = post_warmup or candidates
+        if pool:
+            pct, fullest_event = max(pool, key=lambda item: item[0])
             cause = fullest_event.cause or "cause not logged"
             return (
                 f"{format_kb(fullest_event.heap_after_kb)} heap ({pct:.1f}% of run max heap) "
@@ -992,6 +1019,7 @@ def build_floor_rows(summary: GCSummary) -> list[tuple[str, str]]:
             ("Capacity used for %", f"{format_kb(trend.capacity_kb)} ({trend.capacity_source})")
         )
     used = trend.trend_floors
+    active = trend.active_trend_floors
     skipped = len(trend.floors) - len(used)
     rows.append(
         (
@@ -1001,11 +1029,11 @@ def build_floor_rows(summary: GCSummary) -> list[tuple[str, str]]:
             else str(len(used)),
         )
     )
-    if used:
+    if active:
         rows.append(
             (
                 "First → last floor",
-                f"{format_kb(used[0].value_kb)} → {format_kb(used[-1].value_kb)}",
+                f"{format_kb(active[0].value_kb)} → {format_kb(active[-1].value_kb)}",
             )
         )
     if trend.step_change is not None:
@@ -1033,7 +1061,7 @@ def build_floor_rows(summary: GCSummary) -> list[tuple[str, str]]:
             p_text = "< 0.001" if trend.p_value < 0.001 else f"{trend.p_value:.3f}"
             sampled = (
                 f" on {trend.trend_sample_size} evenly spaced floors"
-                if trend.trend_sample_size < len(used)
+                if trend.trend_sample_size < len(active)
                 else ""
             )
             rows.append(("Trend test (Mann-Kendall p)", f"{p_text}{sampled}"))
@@ -1045,7 +1073,7 @@ def build_floor_rows(summary: GCSummary) -> list[tuple[str, str]]:
                 "stable": "no material growth",
                 "unclear": (
                     "too few samples to confirm a trend"
-                    if len(used) < 5
+                    if len(active) < 5
                     else "no consistent trend: the floors moved, but not steadily"
                 ),
             }
@@ -1073,7 +1101,7 @@ def build_floor_table(summary: GCSummary, limit: int = 30) -> tuple[list[str], l
         must_keep.add(peak_idx)
         if step := summary.floor_trend.step_change:
             for i, floor in enumerate(floors):
-                if floor is step.before or floor is step.after:
+                if floor in (step.before, step.after):
                     must_keep.add(i)
         step_size = (len(floors) - 1) / (limit - 1)
         picked = {round(i * step_size) for i in range(limit)}
@@ -1112,14 +1140,19 @@ def build_old_gen_rows(
         rows.append((f"Peak {label} after any pause", f"{summary.peak_old_pct:.1f}% of {basis}"))
         rows.append((f"Average {label} after any pause", f"{summary.avg_old_pct:.1f}% of {basis}"))
     if summary.full_gc_count:
-        reclaimed = format_kb(summary.avg_reclaimed_kb)
-        if summary.avg_full_gc_reclaimed_pct is not None:
-            reclaimed += f" ({summary.avg_full_gc_reclaimed_pct:.1f}% of the heap before it)"
-        rows.append(("Avg heap freed per Full GC", reclaimed))
         heap_full_denom = (
             full_gc_with_heap if full_gc_with_heap is not None else summary.full_gc_count
         )
-        rows.append(("Full GCs that freed heap", f"{summary.full_gc_reducing}/{heap_full_denom}"))
+        if heap_full_denom > 0:
+            reclaimed = format_kb(summary.avg_reclaimed_kb)
+            if summary.avg_full_gc_reclaimed_pct is not None:
+                reclaimed += f" ({summary.avg_full_gc_reclaimed_pct:.1f}% of the heap before it)"
+            rows.append(("Avg heap freed per Full GC", reclaimed))
+            rows.append(
+                ("Full GCs that freed heap", f"{summary.full_gc_reducing}/{heap_full_denom}")
+            )
+        else:
+            rows.append(("Avg heap freed per Full GC", "n/a (no heap sizes logged)"))
         if summary.heap_full_gc_reclaimed_pcts:
             shown = summary.heap_full_gc_reclaimed_pcts[-12:]
             earlier = len(summary.heap_full_gc_reclaimed_pcts) - len(shown)
@@ -1355,7 +1388,10 @@ def build_safepoint_rows(summary: GCSummary) -> list[tuple[str, str]]:
         [
             ("Safepoints taking ≥ 1 s to reach", str(stats.slow_to_stop_count)),
             ("Associated with GC", str(stats.gc_count)),
-            ("Known non-GC operations", str(stats.non_gc_count or 0)),
+            (
+                "Known non-GC operations",
+                str(stats.non_gc_count) if stats.non_gc_count is not None else "n/a",
+            ),
             ("Unmatched or unknown operations", str(stats.unmatched_count)),
         ]
     )
@@ -1586,7 +1622,7 @@ def build_comparison_table(
 def describe_floor_trend(summary: GCSummary) -> str:
     """One sentence on the comparable occupancy samples."""
     trend = summary.floor_trend
-    floors = trend.trend_floors
+    floors = trend.active_trend_floors
     if not floors:
         return f"Post-GC occupancy trend not assessed: {trend.reason}."
     what = trend.measurement[0].upper() + trend.measurement[1:] if trend.measurement else ""
@@ -2324,13 +2360,14 @@ def render_rich(
     target: Console | None = None,
     *,
     kpi_cards: list[KpiCard] | None = None,
-    full: bool = True,
+    full: bool | None = None,
     view: TerminalView = "all",
     data_limits: list[str] | None = None,
 ) -> None:
     """Print the report to the terminal."""
     out = target or console
-    shown, omitted = select_terminal_sections(sections, full=full, view=view)
+    effective_full = (view == "all") if full is None else full
+    shown, omitted = select_terminal_sections(sections, full=effective_full, view=view)
     out.print()
     for section in shown:
         out.print(_rich_section(section))

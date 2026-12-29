@@ -261,8 +261,18 @@ def _timeline(result: AnalysisResult) -> str:
         return f'<section><h2>Heap and pauses over time</h2><p class="muted">{reason}</p></section>'
     svg = timeline_svg(result.events, result.restarts, result.summary.max_heap_by_segment)
     first = min(result.events, key=lambda event: event.pause_start)
-    if first.wall_clock:
-        clock = f"Times are {first.timestamp.tzname() or 'UTC'}, from {first.pause_start:%Y-%m-%d}."
+    all_dated = all(event.wall_clock for event in result.events)
+    if all_dated:
+        offsets = {event.timestamp.utcoffset() for event in result.events}
+        if len(offsets) > 1:
+            clock = (
+                f"Times are in the log's local time (adjusted across UTC offset changes), "
+                f"from {first.pause_start:%Y-%m-%d}."
+            )
+        else:
+            clock = (
+                f"Times are {first.timestamp.tzname() or 'UTC'}, from {first.pause_start:%Y-%m-%d}."
+            )
     else:
         clock = "Times are since JVM start."
     return (
@@ -272,6 +282,9 @@ def _timeline(result: AnalysisResult) -> str:
     )
 
 
+_NUMERIC_OR_SYMBOL_NAME = re.compile(r"^\d+(?:\.\d+)+$|^System\.gc$")
+
+
 def log_name_cleaner(paths: list[Path], *, hide_log_names: bool) -> CleanText:
     """Replace each log's full path with its name, or with "log 1", "log 2", ... to hide it."""
     if not paths:
@@ -279,30 +292,38 @@ def log_name_cleaner(paths: list[Path], *, hide_log_names: bool) -> CleanText:
     full_replacements: dict[str, str] = {}
     name_replacements: dict[str, str] = {}
     short_replacements: dict[str, str] = {}
+    name_counts: dict[str, int] = {}
+    for path in paths:
+        name_counts[path.name] = name_counts.get(path.name, 0) + 1
     for number, path in enumerate(paths, start=1):
         shown = f"log {number}" if hide_log_names else path.name
         full_str = str(path)
         if full_str != path.name:
             full_replacements[full_str] = shown
         if hide_log_names:
-            if "." in path.name:
+            # Duplicate basenames across directories can only be disambiguated via full path;
+            # numeric/extensionless/System.gc names only match in filename slots so metrics
+            # ("1.0 s") and JVM causes ("System.gc()") are never corrupted.
+            if name_counts[path.name] > 1 and full_str != path.name:
+                continue
+            if "." in path.name and not _NUMERIC_OR_SYMBOL_NAME.match(path.name):
                 name_replacements.setdefault(path.name, shown)
             else:
-                # Extensionless names ("gc", "log", "pause", "1") only match in filename slots
-                # (exact cell, sample prefix "gc:L12", or comma-separated file lists) so they
-                # never corrupt English prose, JVM flags, URLs, or numbers.
                 short_replacements.setdefault(path.name, shown)
     all_replacements = {**short_replacements, **name_replacements, **full_replacements}
     if not all_replacements:
         return lambda text: text
-    parts = [re.escape(key) for key in sorted(full_replacements, key=len, reverse=True)]
+    parts = [
+        rf"(?<![A-Za-z0-9_./\\-]){re.escape(key)}(?![A-Za-z0-9_./\\-])"
+        for key in sorted(full_replacements, key=len, reverse=True)
+    ]
     parts.extend(
         rf"(?<![A-Za-z0-9_.-]){re.escape(key)}(?![A-Za-z0-9_.-])"
         for key in sorted(name_replacements, key=len, reverse=True)
         if key not in full_replacements
     )
     parts.extend(
-        rf"(?:^|(?<=, )){re.escape(key)}(?=$|:L\d+|, )"
+        rf"(?:^|(?<=, )|(?<=: )){re.escape(key)}(?=$|:L\d+|, )"
         for key in sorted(short_replacements, key=len, reverse=True)
         if key not in full_replacements
     )

@@ -167,6 +167,7 @@ class GCEvent:
     # has_heap_data=False), never clamped. See events.normalize_event.
     data_inconsistencies: tuple[str, ...] = ()
     pid: int | None = None  # JVM process id, when the unified log has pid and tid decorators
+    gc_id: int | None = None  # Unified GC(n) sequence id, when logged
 
     @property
     def pause_start(self) -> datetime:
@@ -774,6 +775,25 @@ class FloorTrend(BaseModel):
             for f in self.floors
             if not f.warmup and f.complete and f.measurement == self.measurement
         ]
+
+    @property
+    def active_trend_floors(self) -> list[FloorPoint]:
+        """Floors that the reported slope, span and p-value were actually computed over.
+
+        Differs from ``trend_floors`` when ongoing linear growth was assessed after a step jump.
+        """
+        floors = self.trend_floors
+        if self.step_change is not None and self.direction == "growing":
+            step_after = self.step_change.after
+            start = next((idx for idx, f in enumerate(floors) if f == step_after), None)
+            if start is None:
+                start = next(
+                    (idx for idx, f in enumerate(floors) if f.timestamp >= step_after.timestamp),
+                    None,
+                )
+            if start is not None:
+                return floors[start:]
+        return floors
 
 
 class LiveSetBound(BaseModel):

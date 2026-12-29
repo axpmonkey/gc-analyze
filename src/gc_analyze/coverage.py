@@ -16,6 +16,9 @@ from .models import CandidateCoverage, PauseRecord
 
 _PRINTED_FLAGS_RE: re.Pattern[str] = re.compile(PRINTED_FLAGS_LINE)
 _UNIFIED_LINE_RE: re.Pattern[str] = re.compile(r"^\[[^\]]+\]")
+_UNIFIED_EXIT_HEAP_RE: re.Pattern[str] = re.compile(
+    r"\b(?:DefNew|ParNew|PSYoungGen|ParOldGen|PSOldGen|Tenured)\s+total\s+\d+K"
+)
 _LEGACY_MAX_BACKTRACK = 40
 
 # Substrings that mark a line as a GC pause record, across collectors and log formats.
@@ -60,8 +63,10 @@ def is_gc_candidate_line(line: str) -> bool:
         return False  # indented lines are details of the record above
     if line.startswith("CommandLine flags:") or _PRINTED_FLAGS_RE.match(line):
         return False  # e.g. "-XX:+UseParNewGC" contains "ParNew"
-    if "[gc,exit" in line or "[gc,heap,exit" in line:
-        return False  # the heap summary printed at JVM exit ("DefNew total 19648K, used ...")
+    if "[gc,exit" in line or "[gc,heap,exit" in line or "[gc,phases" in line:
+        return False  # JVM exit heap summaries and per-phase timing sub-lines are not pauses
+    if _UNIFIED_EXIT_HEAP_RE.search(line):
+        return False  # tagless unified exit heap summary ("DefNew total 19648K, used ...")
     # every marker contains one of these; most lines of a catalina.out contain none
     if not ("GC" in line or "Pause" in line or "New" in line or "CMS-" in line):
         return False
@@ -197,8 +202,11 @@ def coverage_from_scan(
     unparsed = [index for index in candidate_lines if not covered(index)]
     sampled = unparsed[:UNPARSED_SAMPLE_LIMIT]
     truncated = find_truncated_final_record(tail, covered)
-    wanted = sampled + ([truncated] if truncated is not None else [])
-    texts = sample_text(wanted) if wanted else {}
+    tail_texts = dict(tail)
+    wanted = [index for index in sampled if index not in tail_texts]
+    if truncated is not None and truncated not in tail_texts:
+        wanted.append(truncated)
+    texts = {**tail_texts, **(sample_text(wanted) if wanted else {})}
     prefix = f"{label}:" if label else ""
     return CandidateCoverage(
         candidate_lines=len(candidate_lines),
@@ -234,13 +242,25 @@ def merge_coverage(parts: list[CandidateCoverage]) -> CandidateCoverage:
     mid-record continues in the next one.
     """
     samples = [s for part in parts for s in part.unparsed_samples][:UNPARSED_SAMPLE_LIMIT]
+    # An empty/header-only file trailing the list should not mask a truncated record at the end
+    # of the last file that actually contained GC candidates or an unfinished record.
+    last_with_activity = next(
+        (
+            part
+            for part in reversed(parts)
+            if part.candidate_lines > 0 or part.truncated_final_record is not None
+        ),
+        parts[-1] if parts else None,
+    )
     return CandidateCoverage(
         candidate_lines=sum(p.candidate_lines for p in parts),
         parsed_candidate_lines=sum(p.parsed_candidate_lines for p in parts),
         unparsed_samples=samples,
         total_lines=sum(p.total_lines for p in parts),
         continuation_lines=sum(p.continuation_lines for p in parts),
-        truncated_final_record=parts[-1].truncated_final_record if parts else None,
+        truncated_final_record=(
+            last_with_activity.truncated_final_record if last_with_activity is not None else None
+        ),
     )
 
 

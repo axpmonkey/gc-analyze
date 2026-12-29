@@ -3,50 +3,80 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
+import secrets
 import stat
-import tempfile
 from collections.abc import Iterable
 from pathlib import Path
 
 
-def _target_mode(path: Path) -> int:
-    """Preserve existing file permissions, or default to standard 0o644."""
-    try:
-        return stat.S_IMODE(path.stat().st_mode)
-    except OSError:
-        return 0o644
+def _create_umask_temp(directory: Path, name: str) -> tuple[int, Path]:
+    """Create an exclusive temp file in ``directory`` respecting the process umask."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    for _ in range(32):
+        candidate = directory / f".{name}.{secrets.token_hex(6)}.tmp"
+        try:
+            descriptor = os.open(candidate, flags, 0o666)
+        except FileExistsError:
+            continue
+        return descriptor, candidate
+    raise OSError(errno.EEXIST, "could not create unique temporary file")
 
 
 def write_chunks_atomic(path: Path, chunks: Iterable[str]) -> None:
     """Stream ``chunks`` to ``path`` through a temporary file in the same directory.
 
     A reader never sees a half-written report: the file appears complete or not at all.
-    An error names ``path``, not the temporary file.
+    Special files (e.g. ``/dev/null``) are streamed directly; new files respect process
+    umask while existing regular files keep their permissions. An error names ``path``.
     """
-    directory = path.parent if str(path.parent) else Path()
-    mode = _target_mode(path)
+    existing_mode: int | None = None
     try:
-        descriptor, temporary = tempfile.mkstemp(
-            dir=directory, prefix=f".{path.name}.", suffix=".tmp"
-        )
+        st = path.stat()
+    except FileNotFoundError:
+        st = None
     except OSError as exc:
         raise OSError(exc.errno, f"cannot write {path}: {exc.strerror}") from exc
-    temporary_path = Path(temporary)
+
+    if st is not None:
+        if stat.S_ISDIR(st.st_mode):
+            raise OSError(errno.EISDIR, f"cannot write {path}: Is a directory")
+        if not stat.S_ISREG(st.st_mode):
+            try:
+                with path.open("w", encoding="utf-8") as handle:
+                    for chunk in chunks:
+                        handle.write(chunk)
+                    handle.flush()
+            except OSError as exc:
+                raise OSError(exc.errno, f"cannot write {path}: {exc.strerror}") from exc
+            return
+        existing_mode = stat.S_IMODE(st.st_mode)
+
+    directory = path.parent if str(path.parent) else Path()
+    try:
+        descriptor, temporary_path = _create_umask_temp(directory, path.name)
+    except OSError as exc:
+        raise OSError(exc.errno, f"cannot write {path}: {exc.strerror}") from exc
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             for chunk in chunks:
                 handle.write(chunk)
             handle.flush()
             os.fsync(handle.fileno())
-        with contextlib.suppress(OSError):
-            temporary_path.chmod(mode)
+        if existing_mode is not None:
+            with contextlib.suppress(OSError):
+                temporary_path.chmod(existing_mode)
         temporary_path.replace(path)
     except OSError as exc:
-        temporary_path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            temporary_path.unlink(missing_ok=True)
         raise OSError(exc.errno, f"cannot write {path}: {exc.strerror}") from exc
     except BaseException:
-        temporary_path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            temporary_path.unlink(missing_ok=True)
         raise
 
 

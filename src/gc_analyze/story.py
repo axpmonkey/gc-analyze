@@ -69,19 +69,24 @@ def _mostly_full_gcs(worst: PauseShareWindow, events: list[GCEvent]) -> bool:
 def _memory_steps(summary: GCSummary, by_code: dict[str, Finding]) -> list[str]:
     trend = summary.floor_trend
     steps: list[str] = []
-    if "live_set_growing" in by_code and trend.slope_mb_per_hour is not None:
-        first, last = trend.trend_floors[0], trend.trend_floors[-1]
-        steps.append(
-            f"Memory still in use after collections kept rising: "
-            f"{format_size_kb(first.value_kb)} to {format_size_kb(last.value_kb)} in "
-            f"{trend.span_hours:.1f} h ({format_mb_per_hour(trend.slope_mb_per_hour)})."
-        )
-    elif trend.step_change is not None:
+    if trend.step_change is not None:
         step = trend.step_change
         steps.append(
             f"Memory still in use after collections jumped from "
             f"{format_size_kb(step.before.value_kb)} to {format_size_kb(step.after.value_kb)} "
             f"between {floor_when(step.before)} and {floor_when(step.after)}."
+        )
+    if "live_set_growing" in by_code and trend.slope_mb_per_hour is not None:
+        active = trend.active_trend_floors
+        first, last = active[0], active[-1]
+        prefix = (
+            "After that jump, memory still in use kept rising: "
+            if trend.step_change is not None
+            else "Memory still in use after collections kept rising: "
+        )
+        steps.append(
+            f"{prefix}{format_size_kb(first.value_kb)} to {format_size_kb(last.value_kb)} in "
+            f"{trend.span_hours:.1f} h ({format_mb_per_hour(trend.slope_mb_per_hour)})."
         )
     peak = summary.peak_post_full_old
     if "heap_occupancy" in by_code:
@@ -98,6 +103,7 @@ def _memory_steps(summary: GCSummary, by_code: dict[str, Finding]) -> list[str]:
             f.measurement == "post-Full-GC heap occupancy"
             and (f.pct_of_capacity or 0.0) > summary.thresholds.heap_warning_percentage
             for f in trend.floors
+            if not f.warmup
         ):
             steps.append("Most of the heap was still in use right after a Full GC.")
         else:

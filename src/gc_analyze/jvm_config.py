@@ -163,7 +163,10 @@ def parse_jvm_heap_config(log_lines: list[str]) -> JVMHeapConfig | None:
                     xmx.group(1), xmx.group(2)
                 )
             if xmn := xmn_pattern.search(flags_str):
-                config_dict["new_size_bytes"] = parse_jvm_size_to_bytes(xmn.group(1), xmn.group(2))
+                xmn_bytes = parse_jvm_size_to_bytes(xmn.group(1), xmn.group(2))
+                config_dict["new_size_bytes"] = xmn_bytes
+                # -Xmn fixes both NewSize and MaxNewSize unless MaxNewSize was also given
+                config_dict.setdefault("max_new_size_bytes", xmn_bytes)
 
             # Parse boolean flags (both +enabled and -disabled)
             for field, pattern in bool_patterns.items():

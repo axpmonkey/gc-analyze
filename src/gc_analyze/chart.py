@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 from bisect import bisect_right
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -54,17 +55,37 @@ def value_step(top_value: float, wanted: int = 4) -> float:
     return next(factor * power for factor in (1.0, 2.0, 5.0, 10.0) if factor * power >= rough)
 
 
+type SeqPoint = tuple[int, Point]
+type ColumnExtrema = tuple[SeqPoint, SeqPoint, SeqPoint, SeqPoint]
+
+
+def _thin_stream(points: Iterable[Point]) -> list[Point]:
+    """Stream-thin ``points`` to at most 4 points per pixel column in O(width) memory."""
+    # Each column keeps (first, lowest_y_point, highest_y_point, last) with arrival order indices
+    columns: dict[int, ColumnExtrema] = {}
+    for seq, point in enumerate(points):
+        col = int(point[0])
+        entry = columns.get(col)
+        item = (seq, point)
+        if entry is None:
+            columns[col] = (item, item, item, item)
+        else:
+            first, low, high, _ = entry
+            if point[1] < low[1][1]:
+                low = item
+            if point[1] > high[1][1]:
+                high = item
+            columns[col] = (first, low, high, item)
+    kept: list[Point] = []
+    for first, low, high, last in columns.values():
+        unique = {item[0]: item[1] for item in (first, low, high, last)}
+        kept.extend(unique[seq] for seq in sorted(unique))
+    return kept
+
+
 def thin_out(points: list[Point]) -> list[Point]:
     """At most four points per picture column: its first, lowest, highest and last."""
-    columns: dict[int, list[Point]] = {}
-    for point in points:
-        columns.setdefault(int(point[0]), []).append(point)
-    kept: list[Point] = []
-    for column in columns.values():
-        lowest = min(range(len(column)), key=lambda index: column[index][1])
-        highest = max(range(len(column)), key=lambda index: column[index][1])
-        kept += [column[index] for index in sorted({0, lowest, highest, len(column) - 1})]
-    return kept
+    return _thin_stream(points)
 
 
 def _by_run(events: list[GCEvent]) -> dict[int, list[GCEvent]]:
@@ -192,11 +213,14 @@ def _heap_panel(
     scale = Scale(*span, max(top_kb / unit_kb * 1.05, 1e-6), HEAP_TOP, HEAP_BOTTOM)
     parts = _grid(scale, unit)
     for events in sized.values():
-        points: list[Point] = []
-        for event in events:
-            points.append((event.pause_start.timestamp(), event.heap_before_kb / unit_kb))
-            points.append((event.pause_end.timestamp(), event.heap_after_kb / unit_kb))
-        drawn = thin_out([(scale.x(moment), scale.y(value)) for moment, value in points])
+        drawn = _thin_stream(
+            (scale.x(moment), scale.y(value))
+            for event in events
+            for moment, value in (
+                (event.pause_start.timestamp(), event.heap_before_kb / unit_kb),
+                (event.pause_end.timestamp(), event.heap_after_kb / unit_kb),
+            )
+        )
         path = "L".join(f"{x:.1f} {y:.1f}" for x, y in drawn)
         parts.append(f'<path class="heap" d="M{path}"/>')
     for run, limit in limits.items():
@@ -270,7 +294,14 @@ def chart_unavailable_reason(events: list[GCEvent]) -> str | None:
     """Why these pauses cannot be drawn on one time line, or None when they can."""
     if not events:
         return "There are no pauses to draw."
-    if len({event.segment for event in events}) > 1 and not all(e.wall_clock for e in events):
+    has_dated = any(e.wall_clock for e in events)
+    all_dated = all(e.wall_clock for e in events)
+    if has_dated and not all_dated:
+        return (
+            "Some pauses have wall-clock dates and others only uptime, so they cannot share "
+            "one time line."
+        )
+    if len({event.segment for event in events}) > 1 and not all_dated:
         return "This log has no dates, so its JVM runs cannot share one time line."
     return None
 

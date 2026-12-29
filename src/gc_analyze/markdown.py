@@ -59,13 +59,11 @@ BRIEF_SHRINK_STEPS: tuple[BriefDetail, ...] = (
     BriefDetail(4, 3, True),
     BriefDetail(4, 3, False),
     BriefDetail(4, 3, False, data_notes=False),
-    BriefDetail(3, 3, False, timeline_rows=2, data_notes=False),
-    BriefDetail(3, 3, False, timeline_rows=2, data_notes=False, actions=False),
-    BriefDetail(0, 3, False),
-    BriefDetail(0, 3, False, timeline_rows=3),
-    BriefDetail(0, 3, False, timeline_rows=3, info_findings=False),
-    BriefDetail(0, 3, False, timeline_rows=3, info_findings=False, data_notes=False),
-    BriefDetail(0, 3, False, timeline_rows=3, info_findings=False, data_notes=False, actions=False),
+    BriefDetail(3, 3, False, data_notes=False),
+    BriefDetail(0, 3, False, data_notes=False),
+    BriefDetail(0, 3, False, timeline_rows=2, data_notes=False),
+    BriefDetail(0, 3, False, timeline_rows=2, info_findings=False, data_notes=False),
+    BriefDetail(0, 3, False, timeline_rows=2, info_findings=False, data_notes=False, actions=False),
 )
 # Flags that matter when reading a GC problem; the rest of the config is left out of --brief
 BRIEF_CONFIG_LABELS: tuple[str, ...] = (
@@ -115,7 +113,7 @@ def _render_section(section: Section) -> str:
         lines += ["| " + " | ".join(_cell(c) for c in row) + " |\n" for row in section.table_rows]
         return "".join(lines) + "\n"
     if section.kind == "bullets":
-        return f"## {title}\n\n" + "".join(f"- {sanitize_text(i)}\n" for i in section.items) + "\n"
+        return f"## {title}\n\n" + "".join(f"- {_inline(i)}\n" for i in section.items) + "\n"
     if section.kind == "findings":
         if not section.findings:
             return f"## {title}\n\n{section.text}\n\n"
@@ -152,13 +150,19 @@ def evenly_spaced_rows(section: Section, limit: int) -> Section:
     base_title = (
         section.title.split(" (", 1)[0] if section.total_rows is not None else section.title
     )
-    step = (len(rows) - 1) / (limit - 1)
+    if limit <= 0 or not rows:
+        sampled: list[list[str]] = []
+    elif limit == 1:
+        sampled = [rows[0]]
+    else:
+        step = (len(rows) - 1) / (limit - 1)
+        sampled = [rows[round(index * step)] for index in range(limit)]
     return Section(
         id=section.id,
-        title=f"{base_title} ({limit} of {total}, evenly spaced)",
+        title=f"{base_title} ({len(sampled)} of {total}, evenly spaced)",
         kind=section.kind,
         headers=section.headers,
-        table_rows=[rows[round(index * step)] for index in range(limit)],
+        table_rows=sampled,
         total_rows=total,
     )
 
@@ -245,7 +249,11 @@ def render_brief_markdown(sections: list[Section], generated: datetime | None = 
         if len(text.encode()) <= BRIEF_MAX_BYTES:
             return text
     minimal = BRIEF_SHRINK_STEPS[-1]
-    by_brief = {i: _brief_section(by_id[i], minimal) for i in BRIEF_SECTION_IDS if i in by_id}
+    by_brief = {
+        i: _brief_section(by_id[i], minimal)
+        for i in BRIEF_SECTION_IDS
+        if i in by_id and not (i == "floors" and minimal.floors == 0)
+    }
     for kept in (
         (
             "header",

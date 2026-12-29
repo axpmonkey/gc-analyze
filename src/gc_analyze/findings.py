@@ -562,7 +562,7 @@ def build_findings(
             )
         )
     if (taken := warnings.claim("live_set_growing")) and trend.slope_mb_per_hour is not None:
-        floors = trend.trend_floors
+        floors = trend.active_trend_floors
         findings.append(
             Finding(
                 severity=_severity(taken),
@@ -1051,6 +1051,7 @@ def build_findings(
         and not trend.trend_floors
         and len(summary.max_heap_by_segment) <= 1
         and heap.events_with_heap_data
+        and not heap.exceeds_max_heap
         and heap.peak_after_gc_pct > summary.thresholds.heap_warning_percentage
     ):
         bound = summary.live_set_bound
@@ -1213,7 +1214,7 @@ def build_diagnosis(
     if not any(f.role == "cause" and f.severity != "info" for f in findings):
         return ""
     trend = summary.floor_trend
-    floors = trend.trend_floors
+    floors = trend.active_trend_floors
     parts: list[str] = []
     step = trend.step_change
     if step is not None:
@@ -1222,13 +1223,14 @@ def build_diagnosis(
             f"{_size(step.after.value_kb)} between {floor_when(step.before)} and "
             f"{floor_when(step.after)}"
         )
-    elif summary.leak.verdict == "growing" and trend.slope_mb_per_hour is not None:
+    if summary.leak.verdict == "growing" and trend.slope_mb_per_hour is not None and floors:
         slope_text = format_mb_per_hour(trend.slope_mb_per_hour)
         parts.append(
             f"{_sentence_case(trend.measurement)} rose {slope_text} "
             f"over {trend.span_hours:.1f} h (from {_size(floors[0].value_kb)} to "
             f"{_size(floors[-1].value_kb)})"
         )
+    reported_pressure = False
     if floors and floors[-1].pct_of_capacity is not None:
         of = "the old generation" if trend.metric == "old" else "the heap"
         latest = floors[-1].pct_of_capacity
@@ -1239,6 +1241,17 @@ def build_diagnosis(
                 else "post-GC occupancy"
             )
             parts.append(f"{label} reached {latest:.1f}% of {of}")
+            reported_pressure = True
+    if (
+        not reported_pressure
+        and summary.peak_post_full_old is not None
+        and summary.peak_post_full_old.pct_of_capacity is not None
+        and summary.peak_post_full_old.pct_of_capacity > summary.thresholds.heap_warning_percentage
+    ):
+        parts.append(
+            "post-Full-GC old-generation occupancy reached "
+            f"{summary.peak_post_full_old.pct_of_capacity:.1f}% of its capacity"
+        )
     if summary.ineffective_full_gc_count:
         limit = summary.thresholds.ineffective_full_gc_reclaim_percentage
         parts.append(

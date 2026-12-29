@@ -32,6 +32,7 @@ type FloatArray = NDArray[np.float64]
 type Panel = Literal["heap", "spaces", "metaspace", "pauses", "rates", "share"]
 type SeriesStyle = Literal["line", "points", "bars"]
 type SizePair = tuple[int | None, int | None]  # KB before and after a pause
+type RateSample = tuple[int, float, float, float]  # (segment, moment, kb, mutator_seconds)
 
 KB_PER_MB = 1024.0
 KB_PER_GB = 1024.0 * 1024.0
@@ -56,6 +57,7 @@ class PlotSeries:
     x: FloatArray
     y: FloatArray
     unavailable_reason: str | None = None
+    is_monotonic: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,7 +65,7 @@ class TimelineData:
     """The analyzed pauses, ready to plot."""
 
     series: dict[str, PlotSeries]
-    events: list[GCEvent]  # by pause start, in step with the two arrays below
+    events: list[GCEvent]  # by pause start, in step with the arrays below
     pause_starts: FloatArray
     pause_seconds: FloatArray
     full_gc_times: FloatArray
@@ -93,8 +95,24 @@ class TimelineData:
     max_gc_pause_seconds: float | None = None
     ihop_gb: float | None = None
     ihop_label: str = ""
+    ihop_panel: Panel = "heap"
     offset_times: FloatArray = field(default_factory=lambda: np.asarray([], dtype=np.float64))
     offset_values: FloatArray = field(default_factory=lambda: np.asarray([], dtype=np.float64))
+    pause_ends: FloatArray = field(default_factory=lambda: np.asarray([], dtype=np.float64))
+    max_pause_seconds: float = 0.0
+    alloc_samples: list[RateSample] = field(default_factory=list[RateSample])
+    promo_samples: list[RateSample] = field(default_factory=list[RateSample])
+    run_end_by_segment: dict[int, float] = field(default_factory=dict[int, float])
+
+    def _effective_pause_ends(self) -> FloatArray:
+        if self.pause_ends.size == self.pause_starts.size:
+            return self.pause_ends
+        return self.pause_starts + self.pause_seconds
+
+    def _effective_max_pause(self) -> float:
+        if self.max_pause_seconds > 0:
+            return self.max_pause_seconds
+        return float(self.pause_seconds.max()) if self.pause_seconds.size else 0.0
 
     def utc_offset_at(self, moment: float) -> float:
         """UTC offset in seconds at ``moment``, accounting for DST transitions in the log."""
@@ -132,33 +150,72 @@ class TimelineData:
         best = low + int(np.argmax(self.safepoint_seconds[low:high]))
         return self.safepoint_events[best]
 
-    def longest_pause_near(self, moment: float, tolerance_seconds: float) -> tuple[int, int] | None:
-        """(event index, pauses in reach): the longest pause around ``moment``.
+    def longest_pause_near(
+        self,
+        moment: float,
+        tolerance_seconds: float,
+        *,
+        allowed_kinds: frozenset[str] | None = None,
+    ) -> tuple[int, int] | None:
+        """(event index, pauses in reach): the longest pause overlapping ``moment ± tolerance``.
 
-        Zoomed out, many pauses share a pixel; the longest is the one worth reading about.
+        Matches both pause starts and pause ends (so clicking a unified-log pause-end
+        timestamp of a >2 s pause still selects that pause).
         """
-        low = int(np.searchsorted(self.pause_starts, moment - tolerance_seconds, side="left"))
+        if not self.pause_starts.size:
+            return None
+        max_pause = self._effective_max_pause()
+        ends = self._effective_pause_ends()
+        low = int(
+            np.searchsorted(self.pause_starts, moment - tolerance_seconds - max_pause, side="left")
+        )
         high = int(np.searchsorted(self.pause_starts, moment + tolerance_seconds, side="right"))
         if high <= low:
             return None
-        return low + int(np.argmax(self.pause_seconds[low:high])), high - low
+        rel = np.flatnonzero(ends[low:high] >= moment - tolerance_seconds)
+        if not rel.size:
+            return None
+        candidates = low + rel
+        if allowed_kinds is not None:
+            filtered = [
+                int(idx)
+                for idx in candidates.tolist()
+                if self.events[int(idx)].gc_kind in allowed_kinds
+            ]
+            if not filtered:
+                return None
+            best = max(filtered, key=lambda idx: float(self.pause_seconds[idx]))
+            return best, len(filtered)
+        best = int(candidates[int(np.argmax(self.pause_seconds[candidates]))])
+        return best, int(candidates.size)
 
     def window_stats(self, low: float, high: float) -> str:
-        """Concise live stats for a highlighted time span ``[low, high]``."""
+        """Concise live stats for a highlighted time span ``[low, high]``.
+
+        Includes pauses that straddle ``low`` or ``high`` (matching ``filter_window`` and
+        ``pause_spans``) so count, max pause and % paused always agree.
+        """
         if high <= low:
             return ""
-        first = int(np.searchsorted(self.pause_starts, low, side="left"))
-        last = int(np.searchsorted(self.pause_starts, high, side="right"))
-        if last <= first:
+        max_pause = self._effective_max_pause()
+        ends = self._effective_pause_ends()
+        cand_low = int(np.searchsorted(self.pause_starts, low - max_pause, side="left"))
+        cand_high = int(np.searchsorted(self.pause_starts, high, side="right"))
+        indices = [
+            idx
+            for idx in range(cand_low, cand_high)
+            if float(ends[idx]) > low and float(self.pause_starts[idx]) < high
+        ]
+        if not indices:
             return f"Selection ({format_duration(high - low)}): no GC pauses"
-        slice_pauses = sorted(self.pause_seconds[first:last].tolist())
+        slice_pauses = sorted(float(self.pause_seconds[idx]) for idx in indices)
         count = len(slice_pauses)
         longest = slice_pauses[-1]
         edges = _array([low, high])
         paused = float(np.diff(_overlap_up_to(self.pause_spans, edges))[0])
         observed = float(np.diff(_overlap_up_to(self.run_spans, edges))[0])
         share = f" · {paused / observed * 100:.1f}% paused" if observed > 0 else ""
-        full_count = sum(1 for e in self.events[first:last] if e.gc_kind == "Full")
+        full_count = sum(1 for idx in indices if self.events[idx].gc_kind == "Full")
         full_text = f" · {full_count} Full" if full_count else ""
         p99 = (
             f" · P99 {format_duration(percentile_sorted(slice_pauses, 99))}"
@@ -209,23 +266,30 @@ def downsample_peak(
             out_x.append(sx)
             out_y.append(sy)
             continue
-        ds = max(2, sx.size // budget)
-        n = sx.size // ds
+        # Pin exact first and last endpoints so connecting lines across idle gaps stay anchored.
+        out_x.append(sx[:1])
+        out_y.append(sy[:1])
+        inner_x, inner_y = sx[1:-1], sy[1:-1]
+        ds = max(2, inner_x.size // budget)
+        n = inner_x.size // ds
         full = n * ds
-        y2 = sy[:full].reshape((n, ds))
-        x_mid = sx[ds // 2 : full : ds]
-        x1 = np.repeat(x_mid, 2)
-        y1 = np.empty(n * 2, dtype=np.float64)
-        y1[0::2] = y2.max(axis=1)
-        y1[1::2] = y2.min(axis=1)
-        out_x.append(x1)
-        out_y.append(y1)
-        if full < sx.size:
-            tail_x = sx[full:]
-            tail_y = sy[full:]
+        if n > 0:
+            y2 = inner_y[:full].reshape((n, ds))
+            x_mid = inner_x[ds // 2 : full : ds]
+            x1 = np.repeat(x_mid, 2)
+            y1 = np.empty(n * 2, dtype=np.float64)
+            y1[0::2] = y2.max(axis=1)
+            y1[1::2] = y2.min(axis=1)
+            out_x.append(x1)
+            out_y.append(y1)
+        if full < inner_x.size:
+            tail_x = inner_x[full:]
+            tail_y = inner_y[full:]
             mid = tail_x[tail_x.size // 2]
             out_x.append(np.asarray([mid, mid], dtype=np.float64))
             out_y.append(np.asarray([tail_y.max(), tail_y.min()], dtype=np.float64))
+        out_x.append(sx[-1:])
+        out_y.append(sy[-1:])
     return np.concatenate(out_x), np.concatenate(out_y)
 
 
@@ -388,23 +452,39 @@ def _run_spans(events: list[GCEvent]) -> dict[int, tuple[float, float]]:
     return spans
 
 
-def _bucket_rates(
-    samples: list[tuple[int, float, float, float]], span_seconds: float
+def bucket_rate_samples(
+    samples: list[RateSample],
+    span_seconds: float,
+    *,
+    window: tuple[float, float] | None = None,
+    run_end_by_segment: dict[int, float] | None = None,
 ) -> tuple[FloatArray, FloatArray]:
     """Aggregate ``(segment, moment, kb, mutator_seconds)`` into time-weighted MiB/s buckets."""
     if not samples:
         return _array([]), _array([])
+    if window is not None:
+        low, high = window
+        effective_span = max(high - low, 1.0)
+        pad = effective_span * 0.1
+        active = [s for s in samples if low - pad <= s[1] <= high + pad]
+    else:
+        effective_span = max(span_seconds, 1.0)
+        active = samples
+    if not active:
+        return _array([]), _array([])
     by_run: dict[int, list[tuple[float, float, float]]] = {}
-    for segment, moment, kb, seconds in samples:
+    for segment, moment, kb, seconds in active:
         by_run.setdefault(segment, []).append((moment, kb, seconds))
-    slice_len = max(1.0, share_slice_length(max(span_seconds, 1.0)))
+    slice_len = max(1.0, share_slice_length(effective_span))
     # Choose a slice giving up to RATE_MAX_SLICES buckets for readable rate curves
-    if span_seconds > 0 and span_seconds / slice_len > RATE_MAX_SLICES:
-        slice_len = span_seconds / RATE_MAX_SLICES
+    if effective_span / slice_len > RATE_MAX_SLICES:
+        slice_len = effective_span / RATE_MAX_SLICES
     out_x: list[FloatArray] = []
     out_y: list[FloatArray] = []
-    for run_samples in sorted(by_run.values(), key=lambda item: item[0][0]):
+    ends = run_end_by_segment or {}
+    for segment, run_samples in sorted(by_run.items(), key=lambda item: item[1][0][0]):
         origin = run_samples[0][0]
+        run_end = ends.get(segment, run_samples[-1][0])
         buckets: dict[int, list[float]] = {}
         for moment, kb, seconds in run_samples:
             idx = int((moment - origin) // slice_len)
@@ -419,7 +499,7 @@ def _bucket_rates(
         for idx in sorted(buckets):
             kb, seconds = buckets[idx]
             if seconds > 0:
-                xs.append(origin + (idx + 0.5) * slice_len)
+                xs.append(min(run_end, origin + (idx + 0.5) * slice_len))
                 ys.append(kb / KB_PER_MB / seconds)
         if not xs:
             continue
@@ -433,14 +513,12 @@ def _bucket_rates(
     return np.concatenate(out_x), np.concatenate(out_y)
 
 
-def _allocation_rate_series(
-    events: list[GCEvent], *, whole_heap: bool, span_seconds: float
-) -> tuple[FloatArray, FloatArray]:
-    """Time-series allocation rate (MiB/s) matching ``analysis._ordered_allocation_rate``."""
+def _allocation_rate_samples(events: list[GCEvent], *, whole_heap: bool) -> list[RateSample]:
+    """Per-interval allocation samples matching ``analysis._ordered_allocation_rate``."""
     by_run: dict[int, list[GCEvent]] = {}
     for event in events:
         by_run.setdefault(event.segment, []).append(event)
-    samples: list[tuple[int, float, float, float]] = []
+    samples: list[RateSample] = []
     for segment, run_events in by_run.items():
         use_young = (
             not whole_heap
@@ -451,39 +529,47 @@ def _allocation_rate_series(
             )
             >= 2
         )
+        last_end: float | None = None
         previous_after: int | None = None
-        previous_end: float | None = None
+        cycle_seconds = 0.0
         for event in run_events:
-            if use_young:
-                if event.young_before_kb is None or event.young_after_kb is None:
-                    if event.gc_kind == "Full":
-                        previous_after = None
-                        previous_end = None
-                    continue
-                before_kb, after_kb = event.young_before_kb, event.young_after_kb
-            else:
-                if not event.has_heap_data:
-                    continue
-                before_kb, after_kb = event.heap_before_kb, event.heap_after_kb
             start = event.pause_start.timestamp()
             end = event.pause_end.timestamp()
-            if previous_after is not None and previous_end is not None:
-                gap = start - previous_end
-                if gap > 0:
-                    samples.append((segment, start, float(max(0, before_kb - previous_after)), gap))
-            previous_after = after_kb
-            previous_end = end
-    return _bucket_rates(samples, span_seconds)
+            if use_young:
+                has_sizes = event.young_before_kb is not None and event.young_after_kb is not None
+                before_kb = event.young_before_kb or 0
+                after_kb = event.young_after_kb or 0
+            else:
+                has_sizes = event.has_heap_data
+                before_kb = event.heap_before_kb
+                after_kb = event.heap_after_kb
+            if last_end is None:
+                last_end = end
+                previous_after = after_kb if has_sizes else None
+                cycle_seconds = 0.0
+                continue
+            if start > last_end:
+                cycle_seconds += start - last_end
+            last_end = max(last_end, end)
+            if has_sizes:
+                if previous_after is not None and cycle_seconds > 0:
+                    samples.append(
+                        (segment, start, float(max(0, before_kb - previous_after)), cycle_seconds)
+                    )
+                previous_after = after_kb
+                cycle_seconds = 0.0
+            elif event.gc_kind in ("Young", "Mixed", "Full"):
+                previous_after = None
+                cycle_seconds = 0.0
+    return samples
 
 
-def _promotion_rate_series(
-    events: list[GCEvent], *, span_seconds: float
-) -> tuple[FloatArray, FloatArray]:
-    """Time-series promotion rate (MiB/s) matching ``analysis._ordered_promotion_rate``."""
+def _promotion_rate_samples(events: list[GCEvent]) -> list[RateSample]:
+    """Per-interval promotion samples matching ``analysis._ordered_promotion_rate``."""
     by_run: dict[int, list[GCEvent]] = {}
     for event in events:
         by_run.setdefault(event.segment, []).append(event)
-    samples: list[tuple[int, float, float, float]] = []
+    samples: list[RateSample] = []
     for segment, run_events in by_run.items():
         last_end: float | None = None
         has_collecting = False
@@ -517,21 +603,16 @@ def _promotion_rate_series(
                 samples.append((segment, start, float(promoted), cycle_seconds))
             has_collecting = True
             cycle_seconds = 0.0
-    return _bucket_rates(samples, span_seconds)
+    return samples
 
 
 def _trend_line(
     trend: FloorTrend, floor_time: Callable[[FloorPoint], float]
 ) -> tuple[FloatArray, FloatArray]:
     """The reported Theil-Sen slope, through the median floor at the median time."""
-    floors = trend.trend_floors
+    floors = trend.active_trend_floors
     if trend.slope_mb_per_hour is None or len(floors) < 2:
         return _array([]), _array([])
-    if trend.step_change is not None and trend.direction == "growing":
-        after_time = floor_time(trend.step_change.after)
-        post = [floor for floor in floors if floor_time(floor) >= after_time]
-        if len(post) >= 2:
-            floors = post
     times = [floor_time(floor) for floor in floors]
     gb_per_second = trend.slope_mb_per_hour / 1024 / 3600
     center_time = median(times)
@@ -655,30 +736,31 @@ def _restarts_shown(
     return [], 'Set "JVM run" to "All runs" to see the restarts'
 
 
-def _ihop_reference(result: AnalysisResult) -> tuple[float | None, str]:
-    """G1 IHOP or CMS initiating threshold in GiB when a single max heap is known."""
+def _ihop_reference(result: AnalysisResult) -> tuple[float | None, str, Panel]:
+    """G1 IHOP (on Heap panel) or CMS initiating threshold (on Spaces panel against Old Gen)."""
     summary = result.summary
     heap = summary.heap
-    if (
-        len(summary.max_heap_by_segment) > 1
-        or not heap.max_heap_known
-        or not heap.max_heap_kb
-        or heap.exceeds_max_heap
-    ):
-        return None, ""
-    max_gb = heap.max_heap_kb / KB_PER_GB
+    if len(summary.max_heap_by_segment) > 1 or heap.exceeds_max_heap:
+        return None, "", "heap"
     config = summary.jvm_heap_config
     if summary.is_g1:
+        if not heap.max_heap_known or not heap.max_heap_kb:
+            return None, "", "heap"
+        max_gb = heap.max_heap_kb / KB_PER_GB
         if config and config.initiating_heap_occupancy_percent is not None:
             pct = config.initiating_heap_occupancy_percent
-            return max_gb * pct / 100.0, f"IHOP {pct}%"
+            return max_gb * pct / 100.0, f"IHOP {pct}%", "heap"
         if summary.g1_metrics and summary.g1_metrics.median_marking_start_pct is not None:
             pct_f = summary.g1_metrics.median_marking_start_pct
-            return max_gb * pct_f / 100.0, f"Mark start ~{pct_f:.0f}%"
+            return max_gb * pct_f / 100.0, f"Mark start ~{pct_f:.0f}%", "heap"
     elif config and config.cms_initiating_occupancy_fraction is not None:
-        pct = config.cms_initiating_occupancy_fraction
-        return max_gb * pct / 100.0, f"CMS threshold {pct}%"
-    return None, ""
+        # CMSInitiatingOccupancyFraction is a percentage of the OLD generation, not max heap.
+        old_totals = [e.old_total_kb for e in result.events if e.old_total_kb]
+        if old_totals:
+            old_gb = max(old_totals) / KB_PER_GB
+            pct = config.cms_initiating_occupancy_fraction
+            return old_gb * pct / 100.0, f"CMS threshold {pct}% of Old", "spaces"
+    return None, "", "heap"
 
 
 def _detected_changes(
@@ -728,7 +810,10 @@ def build_timeline_data(result: AnalysisResult) -> TimelineData:
         missing: str = NOT_RECORDED,
     ) -> None:
         reason = None if data[0].size else missing
-        series[key] = PlotSeries(key, label, panel, style, data[0], data[1], reason)
+        is_monotonic = bool(data[0].size <= 1 or np.all(np.diff(data[0]) >= 0))
+        series[key] = PlotSeries(
+            key, label, panel, style, data[0], data[1], reason, is_monotonic=is_monotonic
+        )
 
     floor_name = "Old-gen floor" if trend.metric == "old" else "Heap floor"
     # Plot only comparable, complete floors (never uncleaned G1 Remark pauses or mixed metrics).
@@ -777,6 +862,11 @@ def build_timeline_data(result: AnalysisResult) -> TimelineData:
         missing=trend.reason or "Not enough data for a trend",
     )
 
+    def _old_sizes(e: GCEvent) -> SizePair:
+        if OLD_AFTER_ABOVE_CAPACITY in e.data_inconsistencies:
+            return e.old_before_kb, None
+        return e.old_before_kb, e.old_after_kb
+
     spaces: tuple[tuple[str, str, Callable[[GCEvent], SizePair]], ...] = (
         ("young", "Young", lambda e: (e.young_before_kb, e.young_after_kb)),
         ("eden", "Eden", lambda e: (e.eden_before_kb, e.eden_after_kb)),
@@ -784,7 +874,7 @@ def build_timeline_data(result: AnalysisResult) -> TimelineData:
         (
             "old",
             "Old (with humongous)" if result.summary.is_g1 else "Old",
-            lambda e: (e.old_before_kb, e.old_after_kb),
+            _old_sizes,
         ),
         ("humongous", "Humongous", lambda e: (e.humongous_before_kb, e.humongous_after_kb)),
     )
@@ -843,19 +933,22 @@ def build_timeline_data(result: AnalysisResult) -> TimelineData:
 
     runs = _run_spans(events)
     run_spans = merge_intervals(list(runs.values()))
+    run_end_by_segment = {seg: span[1] for seg, span in runs.items()}
     span_seconds = (run_spans[-1][1] - run_spans[0][0]) if run_spans else 0.0
+    alloc_samples = _allocation_rate_samples(events, whole_heap=result.summary.is_g1)
+    promo_samples = _promotion_rate_samples(events)
     add(
         "alloc_rate",
         "Allocation rate",
         "rates",
-        _allocation_rate_series(events, whole_heap=result.summary.is_g1, span_seconds=span_seconds),
+        bucket_rate_samples(alloc_samples, span_seconds, run_end_by_segment=run_end_by_segment),
         missing="Need at least two pauses with heap sizes for allocation rate",
     )
     add(
         "promo_rate",
         "Promotion rate",
         "rates",
-        _promotion_rate_series(events, span_seconds=span_seconds),
+        bucket_rate_samples(promo_samples, span_seconds, run_end_by_segment=run_end_by_segment),
         missing="Need Young GCs with old-gen sizes for promotion rate",
     )
 
@@ -893,12 +986,15 @@ def build_timeline_data(result: AnalysisResult) -> TimelineData:
         if config and config.max_gc_pause_millis is not None and config.max_gc_pause_millis > 0
         else None
     )
-    ihop_gb, ihop_label = _ihop_reference(result)
+    ihop_gb, ihop_label, ihop_panel = _ihop_reference(result)
+    pause_starts_arr = _array([event.pause_start.timestamp() for event in events])
+    pause_ends_arr = _array([event.pause_end.timestamp() for event in events])
+    pause_seconds_arr = _array([event.pause_time_seconds for event in events])
     return TimelineData(
         series=series,
         events=events,
-        pause_starts=_array([event.pause_start.timestamp() for event in events]),
-        pause_seconds=_array([event.pause_time_seconds for event in events]),
+        pause_starts=pause_starts_arr,
+        pause_seconds=pause_seconds_arr,
         full_gc_times=series["pause_Full"].x,
         failure_times=failure_times,
         failures_unavailable_reason=(
@@ -930,6 +1026,12 @@ def build_timeline_data(result: AnalysisResult) -> TimelineData:
         max_gc_pause_seconds=max_gc_pause_seconds,
         ihop_gb=ihop_gb,
         ihop_label=ihop_label,
+        ihop_panel=ihop_panel,
         offset_times=_array(offset_times_list),
         offset_values=_array(offset_values_list),
+        pause_ends=pause_ends_arr,
+        max_pause_seconds=float(pause_seconds_arr.max()) if pause_seconds_arr.size else 0.0,
+        alloc_samples=alloc_samples,
+        promo_samples=promo_samples,
+        run_end_by_segment=run_end_by_segment,
     )

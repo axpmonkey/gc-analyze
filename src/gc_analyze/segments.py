@@ -14,6 +14,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
+from .events import parse_log_timestamp
 from .jvm_runs import UPTIME_RESTART_TOLERANCE_SECONDS, pid_changed, uptime_went_back
 from .models import CandidateCoverage, GCEvent, SegmentInfo, SideRecord
 from .parsers import GCParser
@@ -59,10 +60,80 @@ class LoadedFile:
         return self.events[0] if self.events else None
 
 
+def _file_opening_time(loaded: LoadedFile, *, wall_clock: bool) -> float | None:
+    """First timestamp/uptime from an eventless file's scan marks, if any."""
+    mark = loaded.facts.time_marks.get(0)
+    if mark is None:
+        return None
+    if wall_clock and mark.stamp_from is not None:
+        try:
+            return parse_log_timestamp(mark.stamp_from[1]).timestamp()
+        except ValueError:
+            return None
+    if not wall_clock and mark.uptime_from is not None:
+        return mark.uptime_from[1]
+    return None
+
+
+def _order_uptime_files(files: list[LoadedFile]) -> list[LoadedFile]:
+    """Order uptime-only files, preserving in-file-restart rotation chains.
+
+    When a file contains a restart (e.g., Run 1 500s..600s then Run 2 1s..100s) and the next
+    rotated file continues Run 2 (100s..200s), sorting purely by first uptime puts the
+    continuation before the restart file. Detect files whose tail uptime leads into another
+    file's head uptime while their own head uptime is higher.
+    """
+    ordered = sorted(
+        files,
+        key=lambda f: (
+            f.first_event.uptime_seconds
+            if f.first_event and f.first_event.uptime_seconds is not None
+            else 0.0
+        ),
+    )
+    # Check if any file has an internal uptime restart whose tail feeds an earlier file's head
+    restarted = [
+        f
+        for f in ordered
+        if f.events
+        and f.events[0].uptime_seconds is not None
+        and f.events[-1].uptime_seconds is not None
+        and uptime_went_back(f.events[0].uptime_seconds, f.events[-1].uptime_seconds)
+    ]
+    if not restarted:
+        return ordered
+    result = list(ordered)
+    for pivot in restarted:
+        pivot_tail = pivot.events[-1].uptime_seconds
+        pivot_head = pivot.events[0].uptime_seconds
+        assert pivot_tail is not None and pivot_head is not None
+        continuations = [
+            f
+            for f in result
+            if f is not pivot
+            and f.first_event is not None
+            and f.first_event.uptime_seconds is not None
+            and pivot_tail - UPTIME_RESTART_TOLERANCE_SECONDS
+            <= f.first_event.uptime_seconds
+            < pivot_head
+        ]
+        if continuations:
+            earliest_idx = min(result.index(f) for f in continuations)
+            pivot_idx = result.index(pivot)
+            if pivot_idx > earliest_idx:
+                result.pop(pivot_idx)
+                result.insert(earliest_idx, pivot)
+    return result
+
+
 def order_files(files: list[LoadedFile]) -> list[LoadedFile]:
-    """Order files by first wall-clock time when every file has one, else by first uptime."""
+    """Order files by first wall-clock time when every file has one, else by first uptime.
+
+    Eventless files with a timed startup line are placed by that time rather than pushed
+    behind later files (preserving startup config and avoiding masking EOF truncation).
+    """
     with_events = [f for f in files if f.first_event is not None]
-    if len(with_events) < 2:
+    if len(files) < 2 or not with_events:
         return files
 
     def first(f: LoadedFile) -> GCEvent:
@@ -70,12 +141,44 @@ def order_files(files: list[LoadedFile]) -> list[LoadedFile]:
         assert event is not None
         return event
 
-    if all(first(f).wall_clock for f in with_events):
-        key = {id(f): first(f).timestamp.timestamp() for f in with_events}
+    use_wall_clock = all(first(f).wall_clock for f in with_events)
+    if use_wall_clock:
+        ordered = sorted(with_events, key=lambda f: first(f).timestamp.timestamp())
     else:
-        key = {id(f): first(f).uptime_seconds or 0.0 for f in with_events}
-    ordered = sorted(with_events, key=lambda f: key[id(f)])
-    return ordered + [f for f in files if f.first_event is None]
+        ordered = _order_uptime_files(with_events)
+
+    eventless = [f for f in files if f.first_event is None]
+    if not eventless:
+        return ordered
+    result = list(ordered)
+    for empty in eventless:
+        opened = _file_opening_time(empty, wall_clock=use_wall_clock)
+        if opened is None:
+            # Keep untimed empty files before the first event file if they preceded it in input
+            orig_pos = files.index(empty)
+            if orig_pos == 0:
+                result.insert(0, empty)
+            else:
+                result.append(empty)
+            continue
+        inserted = False
+        for idx, candidate in enumerate(result):
+            ref = (
+                (
+                    candidate.first_event.timestamp.timestamp()
+                    if use_wall_clock
+                    else (candidate.first_event.uptime_seconds or 0.0)
+                )
+                if candidate.first_event is not None
+                else _file_opening_time(candidate, wall_clock=use_wall_clock)
+            )
+            if ref is not None and opened <= ref:
+                result.insert(idx, empty)
+                inserted = True
+                break
+        if not inserted:
+            result.append(empty)
+    return result
 
 
 def _continues(previous: GCEvent, event: GCEvent) -> bool:
@@ -98,6 +201,9 @@ def _continues(previous: GCEvent, event: GCEvent) -> bool:
     return True
 
 
+_STW_SEQ_KINDS: frozenset[str] = frozenset({"Young", "Mixed", "Full"})
+
+
 def assign_segments(files: list[LoadedFile]) -> tuple[list[GCEvent], list[SegmentInfo]]:
     """Tag every event with its segment; return them all (file order, then line order).
 
@@ -105,6 +211,7 @@ def assign_segments(files: list[LoadedFile]) -> tuple[list[GCEvent], list[Segmen
     """
     segment = 1
     previous: GCEvent | None = None
+    last_stw_gc_id: int | None = None
     tagged: list[GCEvent] = []
     for loaded in files:
         headers = loaded.header_line_numbers
@@ -116,10 +223,23 @@ def assign_segments(files: list[LoadedFile]) -> tuple[list[GCEvent], list[Segmen
             while header_index < len(headers) and headers[header_index] <= prior_line:
                 header_index += 1
             header_between = header_index < len(headers) and headers[header_index] < this_line
-            if previous is not None and (not _continues(previous, event) or header_between):
+            gc_id_reset = (
+                previous is not None
+                and (previous.uptime_seconds is None or event.uptime_seconds is None)
+                and event.gc_kind in _STW_SEQ_KINDS
+                and last_stw_gc_id is not None
+                and event.gc_id is not None
+                and event.gc_id <= last_stw_gc_id
+            )
+            if previous is not None and (
+                not _continues(previous, event) or header_between or gc_id_reset
+            ):
                 segment += 1
+                last_stw_gc_id = None
             segmented = event if event.segment == segment else replace(event, segment=segment)
             file_events.append(segmented)
+            if segmented.gc_kind in _STW_SEQ_KINDS and segmented.gc_id is not None:
+                last_stw_gc_id = segmented.gc_id
             previous, prior_line = segmented, this_line
         loaded.events = file_events
         tagged.extend(file_events)

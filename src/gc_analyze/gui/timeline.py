@@ -19,7 +19,7 @@ from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QSplitter, QStyleOptionGraphicsItem, QVBoxLayout, QWidget
 
 from ..analysis import format_duration, format_size_kb, format_time, window_name
-from ..models import GCEvent, SideRecord
+from ..models import GC_KINDS, GCEvent, SideRecord
 from ..restarts import describe_restart
 from .choices import (
     CHANGE_KEY,
@@ -37,6 +37,7 @@ from .series import (
     Panel,
     PlotSeries,
     TimelineData,
+    bucket_rate_samples,
     downsample_peak,
     paused_share,
     thin_scatter_points,
@@ -77,14 +78,19 @@ def format_uptime(seconds: float, spacing: float | None = None) -> str:
     if seconds < 0:
         return ""
     if spacing is not None and spacing < 1.0:
-        if seconds < 60:
-            return f"{seconds:.3f}".rstrip("0").rstrip(".") + "s"
-        whole = int(seconds)
-        frac = f"{seconds - whole:.3f}".lstrip("0").rstrip("0")
+        total_ms = round(seconds * 1000)
+        whole, millis = divmod(total_ms, 1000)
+        frac = f".{millis:03d}".rstrip("0") if millis else ""
+        if whole < 60:
+            return f"{whole}{frac}s"
         sec_part = f"{whole % 60:02d}{frac}s"
         if whole < 3600:
             return f"{whole // 60}m {sec_part}"
-        return f"{whole // 3600}h {whole % 3600 // 60:02d}m {sec_part}"
+        if whole < 86400:
+            return f"{whole // 3600}h {whole % 3600 // 60:02d}m {sec_part}"
+        return (
+            f"{whole // 86400}d {whole % 86400 // 3600:02d}h {whole % 3600 // 60:02d}m {sec_part}"
+        )
     if seconds < 60:
         return f"{seconds:.3f}".rstrip("0").rstrip(".") + "s"
     whole = round(seconds)
@@ -210,12 +216,14 @@ class TimeMarks(pg.GraphicsObject):
         widths = np.maximum(self._ends[visible] - starts, pixel)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(self._color)
-        drawn_to = -np.inf
+        drawn_to = view.left()
+        view_right = view.right()
         for start, width in zip(starts.tolist(), widths.tolist(), strict=True):
             left = max(start, drawn_to)  # marks sharing a pixel do not pile up in color
-            if start + width > left:
-                painter.drawRect(QRectF(left, view.top(), start + width - left, view.height()))
-                drawn_to = start + width
+            right = min(start + width, view_right)
+            if right > left:
+                painter.drawRect(QRectF(left, view.top(), right - left, view.height()))
+                drawn_to = right
 
 
 class Timeline(QWidget):
@@ -223,6 +231,7 @@ class Timeline(QWidget):
 
     pause_described = Signal(str)
     pause_selected = Signal(object)  # GCEvent
+    safepoint_selected = Signal(object)  # SideRecord
     range_changed = Signal()
     selection_changed = Signal(str)
 
@@ -284,12 +293,22 @@ class Timeline(QWidget):
         self.reset_zoom()
 
     def set_theme(self, theme: Theme) -> None:
-        """Redraw in other colors, keeping the zoom."""
+        """Redraw in other colors, keeping the zoom and any active range brush."""
         self.theme = theme
         if self.data is not None:
             window = self.visible_range()
+            selected = self.selected_range()
             self.set_data(self.data)
             self.set_visible_range(*window)
+            if selected is not None:
+                self.set_select_mode(True)
+                self._syncing_region = True
+                try:
+                    for region in self._regions.values():
+                        region.setRegion(selected)
+                finally:
+                    self._syncing_region = False
+                self._emit_selection_stats(*selected)
 
     def _add_panel(self, panel: Panel, data: TimelineData) -> None:
         if data.wall_clock:
@@ -365,7 +384,7 @@ class Timeline(QWidget):
             self.plots["pauses"].addItem(goal_line, ignoreBounds=True)
             lines.append(goal_line)
             self._pause_threshold_lines.append((goal_line, data.max_gc_pause_seconds))
-        if "heap" in self.plots and data.ihop_gb is not None:
+        if data.ihop_panel in self.plots and data.ihop_gb is not None:
             ihop_pen = pg.mkPen(self.theme.cycle, width=1.2, style=Qt.PenStyle.DashLine)
             ihop_line = pg.InfiniteLine(
                 pos=data.ihop_gb,
@@ -375,7 +394,7 @@ class Timeline(QWidget):
                 labelOpts={"position": 0.96, "color": self.theme.cycle},
             )
             ihop_line.setZValue(2)
-            self.plots["heap"].addItem(ihop_line, ignoreBounds=True)
+            self.plots[data.ihop_panel].addItem(ihop_line, ignoreBounds=True)
             lines.append(ihop_line)
         if lines:
             self.items[THRESHOLD_KEY] = lines
@@ -396,7 +415,9 @@ class Timeline(QWidget):
             symbol = PAUSE_SYMBOLS.get(series.key, "o")
             y = np.maximum(series.y, LOG_FLOOR_SECONDS) if series.panel == "pauses" else series.y
             dx, dy = thin_scatter_points(
-                series.x, y, keep_min=series.panel == "pauses" and self._log_pauses
+                series.x,
+                y,
+                keep_min=series.key == "floor" or (series.panel == "pauses" and self._log_pauses),
             )
             size = 11 if series.key == "pause_Full" else 8 if series.key == SAFEPOINT_KEY else 6
             needs_pen = symbol in ("+", "x")
@@ -470,8 +491,15 @@ class Timeline(QWidget):
             axis.setHeight(None if is_lowest else 8)
             axis.showLabel(is_lowest)
             if is_lowest and self.data is not None:
-                clock = format_utc_offset(self.data.utc_offset_seconds)
-                text = f"Time ({clock})" if self.data.wall_clock else "Time since JVM start"
+                if self.data.wall_clock:
+                    clock = (
+                        "local, DST-adjusted"
+                        if self.data.offset_times.size > 1
+                        else format_utc_offset(self.data.utc_offset_seconds)
+                    )
+                    text = f"Time ({clock})"
+                else:
+                    text = "Time since JVM start"
                 plot.setLabel("bottom", text, color=self.theme.text)
         self._fit_heights()
 
@@ -501,7 +529,7 @@ class Timeline(QWidget):
             self.range_changed.emit()
             return
         low, high = self.visible_range()
-        span = max(1.0, high - low)
+        span = max(MIN_VISIBLE_SECONDS, high - low)
         start = max(self.data.start, low + span * 0.25)
         end = min(self.data.end, low + span * 0.75)
         if end <= start:
@@ -633,11 +661,33 @@ class Timeline(QWidget):
     def _refresh_lines(self, low: float, high: float) -> None:
         """Update visible line curves with NaN-safe, tail-preserving peak downsampling."""
         for key, (series, item) in self._line_items.items():
-            if key not in self._shown:
+            if key not in self._shown or series.panel == "rates":
                 continue
             sx, sy = visible_slice(series, low, high)
             dx, dy = downsample_peak(sx, sy)
             item.setData(dx, dy, connect="finite")
+
+    def _refresh_rates(self, data: TimelineData, low: float, high: float) -> float:
+        """Dynamically re-bucket visible allocation/promotion rate curves for ``[low, high]``."""
+        peak = 0.0
+        for key, samples in (
+            ("alloc_rate", data.alloc_samples),
+            ("promo_rate", data.promo_samples),
+        ):
+            if key not in self._shown or key not in self._line_items:
+                continue
+            _, item = self._line_items[key]
+            rx, ry = bucket_rate_samples(
+                samples,
+                max(high - low, 1.0),
+                window=(low, high),
+                run_end_by_segment=data.run_end_by_segment,
+            )
+            item.setData(rx, ry, connect="finite")
+            finite = ry[np.isfinite(ry)]
+            if finite.size:
+                peak = max(peak, float(finite.max()))
+        return peak
 
     def _refresh_points(self, low: float, high: float) -> None:
         """Clip and bucket-thin visible scatter series so 100k+ pauses stay responsive."""
@@ -648,7 +698,9 @@ class Timeline(QWidget):
             if series.panel == "pauses":
                 sy = np.maximum(sy, LOG_FLOOR_SECONDS)
             dx, dy = thin_scatter_points(
-                sx, sy, keep_min=series.panel == "pauses" and self._log_pauses
+                sx,
+                sy,
+                keep_min=series.key == "floor" or (series.panel == "pauses" and self._log_pauses),
             )
             item.setData(dx, dy)
 
@@ -658,11 +710,16 @@ class Timeline(QWidget):
             return
         low, high = self.visible_range()
         self._refresh_lines(low, high)
+        rates_top = self._refresh_rates(self.data, low, high)
         self._refresh_points(low, high)
         share_top = self._draw_share(self.data, low, high)
         for panel, plot in self.plots.items():
             if panel == "share":
                 plot.setYRange(0, share_top * 1.06 or 1.0, padding=0)
+                continue
+            if panel == "rates":
+                if rates_top > 0:
+                    plot.setYRange(0, rates_top * 1.06, padding=0)
                 continue
             shown = [
                 series
@@ -692,6 +749,7 @@ class Timeline(QWidget):
         starts, share, _, length = paused_share(data.pause_spans, data.run_spans, (low, high))
         known = np.isfinite(share)
         if not known.any():
+            bars[0].setOpts(x0=[], width=1, y0=0, y1=[])
             return 0.0
         bars[0].setOpts(x0=starts[known], width=length, y0=0, y1=share[known])
         self.plots["share"].setLabel(
@@ -712,6 +770,33 @@ class Timeline(QWidget):
             pixel = float(view.viewPixelSize()[0])
             self.pause_described.emit(self.describe(moment, pixel * HOVER_REACH_PIXELS))
 
+    def _visible_pause_kinds(self) -> frozenset[str]:
+        return frozenset(kind for kind in GC_KINDS if f"pause_{kind}" in self._shown)
+
+    def _pick_pause_or_safepoint(
+        self, moment: float, tolerance_seconds: float
+    ) -> tuple[SideRecord | None, tuple[int, int] | None]:
+        """Return whichever of safepoint or visible GC pause is longer near ``moment``."""
+        if self.data is None:
+            return None, None
+        sp = (
+            self.data.safepoint_near(moment, tolerance_seconds)
+            if SAFEPOINT_KEY in self._shown
+            else None
+        )
+        allowed = self._visible_pause_kinds()
+        found = (
+            self.data.longest_pause_near(moment, tolerance_seconds, allowed_kinds=allowed)
+            if allowed
+            else None
+        )
+        if sp is not None and found is not None:
+            gc_seconds = float(self.data.pause_seconds[found[0]])
+            if gc_seconds >= sp.seconds:
+                return None, found
+            return sp, None
+        return sp, found
+
     def _mouse_clicked(self, plot: Any, click: Any) -> None:
         if self.data is None or click.button() != Qt.MouseButton.LeftButton:
             return
@@ -721,7 +806,10 @@ class Timeline(QWidget):
             return
         moment = float(view.mapSceneToView(pos).x())
         pixel = float(view.viewPixelSize()[0])
-        if found := self.data.longest_pause_near(moment, pixel * CLICK_REACH_PIXELS):
+        sp, found = self._pick_pause_or_safepoint(moment, pixel * CLICK_REACH_PIXELS)
+        if sp is not None:
+            self.safepoint_selected.emit(sp)
+        elif found is not None:
             self.pause_selected.emit(self.data.events[found[0]])
 
     def describe(self, moment: float, tolerance_seconds: float) -> str:
@@ -736,11 +824,9 @@ class Timeline(QWidget):
             change := self.data.change_near(moment, tolerance_seconds)
         ):
             return change
-        if SAFEPOINT_KEY in self._shown and (
-            sp := self.data.safepoint_near(moment, tolerance_seconds)
-        ):
+        sp, found = self._pick_pause_or_safepoint(moment, tolerance_seconds)
+        if sp is not None:
             return self.describe_safepoint(sp)
-        found = self.data.longest_pause_near(moment, tolerance_seconds)
         if found is None:
             return ""
         index, count = found
@@ -792,10 +878,31 @@ def visible_slice(series: PlotSeries, low: float, high: float) -> tuple[FloatArr
     x, y = series.x, series.y
     if not x.size:
         return x, y
-    if x.size > 1 and not bool(np.all(np.diff(x) >= 0)):
-        # Overlapping JVM runs are grouped per run, so x restarts at each run boundary.
-        mask = ((x >= low) & (x <= high)) | ~np.isfinite(y)
-        return x[mask], y[mask]
+    if not series.is_monotonic:
+        # Overlapping JVM runs are grouped per run separated by NaN; slice each run with
+        # boundary neighbors so zoomed-in lines and heap_max never vanish across gaps.
+        finite = np.isfinite(x) & np.isfinite(y)
+        padded = np.concatenate(([False], finite, [False]))
+        starts = np.flatnonzero(padded[1:] & ~padded[:-1])
+        ends = np.flatnonzero(~padded[1:] & padded[:-1])
+        out_x: list[FloatArray] = []
+        out_y: list[FloatArray] = []
+        for seg_start, seg_end in zip(starts.tolist(), ends.tolist(), strict=True):
+            sx, sy = x[seg_start:seg_end], y[seg_start:seg_end]
+            first = int(np.searchsorted(sx, low, side="left"))
+            last = int(np.searchsorted(sx, high, side="right"))
+            if series.style == "line":
+                first, last = max(0, first - 1), min(sx.size, last + 1)
+            if last <= first:
+                continue
+            if out_x:
+                out_x.append(np.asarray([sx[first]], dtype=np.float64))
+                out_y.append(np.asarray([np.nan], dtype=np.float64))
+            out_x.append(sx[first:last])
+            out_y.append(sy[first:last])
+        if not out_x:
+            return x[:0], y[:0]
+        return np.concatenate(out_x), np.concatenate(out_y)
     first = int(np.searchsorted(x, low, side="left"))
     last = int(np.searchsorted(x, high, side="right"))
     if series.style == "line":

@@ -5,8 +5,9 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from pathlib import Path
+from typing import override
 
-from PySide6.QtCore import QModelIndex, Qt, QUrl, Signal, Slot
+from PySide6.QtCore import QModelIndex, QObject, QRunnable, Qt, QThreadPool, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QComboBox,
@@ -44,6 +45,7 @@ from .tables import (
     format_event_details,
     pause_ranges,
     read_event_log_context,
+    read_log_context_at,
     sla_pause_ranges,
     space_sizes,
     suggested_range_seconds,
@@ -57,6 +59,43 @@ CUSTOM_MODE = "Custom width"
 METRIC_TIME = "Time paused"
 METRIC_COUNT = "Pause count"
 EVENT_FILTERS: tuple[str, ...] = ("All", "Full GCs", "Failures", "> Warning", "CPU stalls")
+# Files smaller than this (and uncompressed) read synchronously (<1 ms); larger or gzipped
+# logs load raw context on a background worker so the Qt UI thread never freezes.
+ASYNC_LOG_CONTEXT_BYTES = 1024 * 1024
+
+
+def should_load_context_async(source_file: str | None) -> bool:
+    """True when reading raw log lines from ``source_file`` could block the UI thread."""
+    if not source_file:
+        return False
+    path = Path(source_file)
+    if path.suffix.lower() == ".gz":
+        return True
+    try:
+        return path.stat().st_size > ASYNC_LOG_CONTEXT_BYTES
+    except OSError:
+        return False
+
+
+class _LogContextSignals(QObject):
+    loaded = Signal(int, str)
+
+
+class LogContextTask(QRunnable):
+    """Read raw GC log lines around one record off the Qt UI thread."""
+
+    def __init__(self, request: int, source_file: str | None, line_number: int | None) -> None:
+        super().__init__()
+        self.setAutoDelete(False)
+        self.signals = _LogContextSignals()
+        self._request = request
+        self._source_file = source_file
+        self._line_number = line_number
+
+    @override
+    def run(self) -> None:
+        text = read_log_context_at(self._source_file, self._line_number)
+        self.signals.loaded.emit(self._request, text)
 
 
 def format_ms(seconds: float) -> str:
@@ -356,26 +395,27 @@ class MemoryPage(BarsPage[SpaceSizes]):
         """Show ``report``."""
         summary = report.result.summary
         heap = summary.heap
-        single_max_heap = (
-            heap.max_heap_kb
-            if heap.max_heap_known
-            and not heap.exceeds_max_heap
-            and len(summary.max_heap_by_segment) <= 1
-            else None
-        )
+        distinct_caps = {cap for cap in summary.max_heap_by_segment.values() if cap}
+        multi_caps = len(distinct_caps) > 1
+        shared_max_heap: int | None = None
+        if not heap.exceeds_max_heap:
+            if heap.max_heap_known and heap.max_heap_kb and len(summary.max_heap_by_segment) <= 1:
+                shared_max_heap = heap.max_heap_kb
+            elif len(distinct_caps) == 1:
+                shared_max_heap = next(iter(distinct_caps))
         meta = summary.metaspace_analysis
         max_meta = meta.max_metaspace_kb if meta and meta.limit_known else None
         rows = space_sizes(
             report.result.events,
             is_g1=summary.is_g1,
-            max_heap_kb=single_max_heap,
+            max_heap_kb=shared_max_heap,
             max_metaspace_kb=max_meta,
         )
-        if len(summary.max_heap_by_segment) > 1:
+        if multi_caps:
             self._note.setText(
                 "Peak across shown runs (max heap differs by run — see per-run table below)"
             )
-        elif single_max_heap is not None:
+        elif shared_max_heap is not None:
             self._note.setText(
                 "Peak use against configured max (-Xmx / limit) where known, else peak committed"
             )
@@ -403,6 +443,10 @@ class EventsPage(QWidget):
     def __init__(self) -> None:
         super().__init__()
         self._events: list[GCEvent] = []
+        self._search_index: dict[int, str] = {}
+        self._file_key: tuple[Path, ...] = ()
+        self._log_request = 0
+        self._log_tasks: dict[int, LogContextTask] = {}
         self._warning_seconds = 5.0
         self.model: RowsModel[GCEvent] = RowsModel(_event_columns())
         self.table: QTableView = table_view(self.model)
@@ -423,11 +467,12 @@ class EventsPage(QWidget):
         self.log_viewer.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.log_viewer.setPlaceholderText("Raw GC log lines for the selected pause appear here.")
 
-        self.kind.activated.connect(self._apply_filters)
-        self.quick_filter.activated.connect(self._apply_filters)
-        self.search_box.textChanged.connect(self._apply_filters)
+        self.kind.activated.connect(self.apply_filters)
+        self.quick_filter.activated.connect(self.apply_filters)
+        self.search_box.textChanged.connect(self.apply_filters)
         self.table.doubleClicked.connect(self._row_activated)
         self.table.selectionModel().currentRowChanged.connect(self._row_selected)
+        self.table.horizontalHeader().sortIndicatorChanged.connect(self._sort_changed)
 
         controls = QHBoxLayout()
         controls.addWidget(QLabel("Show"))
@@ -453,12 +498,22 @@ class EventsPage(QWidget):
         layout.addLayout(controls)
         layout.addWidget(splitter, 1)
 
-    def show_report(self, report: AnalysisReport, theme: Theme) -> None:
+    def show_report(
+        self, report: AnalysisReport, theme: Theme, *, preserve_filters: bool = False
+    ) -> None:
         """List the pauses of ``report``."""
+        file_key = tuple(loaded.path for loaded in report.result.files)
+        if not preserve_filters and file_key != self._file_key:
+            self.quick_filter.setCurrentText(EVENT_FILTERS[0])
+            self.search_box.blockSignals(True)
+            self.search_box.clear()
+            self.search_box.blockSignals(False)
+        self._file_key = file_key
         self._events = report.result.events
+        self._search_index = {id(e): _event_haystack(e) for e in self._events}
         self._warning_seconds = report.result.summary.thresholds.longest_pause_warning_seconds
         list_kinds(self.kind, self._events)
-        self._apply_filters()
+        self.apply_filters()
         # Hide trailing columns that carry no information for this log
         self.table.setColumnHidden(9, not report.result.summary.cpu_times_logged)
         self.table.setColumnHidden(11, report.result.summary.jvm_run_count <= 1)
@@ -466,7 +521,7 @@ class EventsPage(QWidget):
         self.table.resizeColumnsToContents()
 
     @Slot()
-    def _apply_filters(self) -> None:
+    def apply_filters(self) -> None:
         filtered = events_of_kind(self._events, self.kind.currentText())
         quick = self.quick_filter.currentText()
         if quick == "Full GCs":
@@ -490,14 +545,22 @@ class EventsPage(QWidget):
             ]
         query = self.search_box.text().strip().casefold()
         if query:
-            filtered = [e for e in filtered if _event_matches(e, query)]
+            filtered = [
+                e for e in filtered if query in self._search_index.get(id(e), _event_haystack(e))
+            ]
         self.model.set_rows(filtered)
         self.count_label.setText(f"{len(filtered):,} of {len(self._events):,} pauses")
-        if filtered:
-            self._show_event_inspector(filtered[0])
+        if self.model.rows:
+            self._show_event_inspector(self.model.rows[0])
         else:
+            self._log_request += 1
             self.details_text.setText("No pauses match the current filter.")
             self.log_viewer.clear()
+
+    @Slot(int, Qt.SortOrder)
+    def _sort_changed(self, _column: int, _order: Qt.SortOrder) -> None:
+        if self.model.rows:
+            self._show_event_inspector(self.model.rows[0])
 
     @Slot(QModelIndex, QModelIndex)
     def _row_selected(self, current: QModelIndex, _previous: QModelIndex) -> None:
@@ -505,8 +568,23 @@ class EventsPage(QWidget):
             self._show_event_inspector(self.model.rows[current.row()])
 
     def _show_event_inspector(self, event: GCEvent) -> None:
+        self._log_request += 1
+        request = self._log_request
         self.details_text.setText(format_event_details(event))
-        self.log_viewer.setPlainText(read_event_log_context(event))
+        if should_load_context_async(event.source_file):
+            self.log_viewer.setPlainText("Loading raw GC log lines…")
+            task = LogContextTask(request, event.source_file, event.line_number)
+            task.signals.loaded.connect(self._log_context_ready)
+            self._log_tasks[request] = task
+            QThreadPool.globalInstance().start(task)
+        else:
+            self.log_viewer.setPlainText(read_event_log_context(event))
+
+    @Slot(int, str)
+    def _log_context_ready(self, request: int, text: str) -> None:
+        self._log_tasks.pop(request, None)
+        if request == self._log_request:
+            self.log_viewer.setPlainText(text)
 
     @Slot(QModelIndex)
     def _row_activated(self, index: QModelIndex) -> None:
@@ -514,8 +592,8 @@ class EventsPage(QWidget):
             self.pause_chosen.emit(self.model.rows[index.row()])
 
 
-def _event_matches(event: GCEvent, query: str) -> bool:
-    haystack = " ".join(
+def _event_haystack(event: GCEvent) -> str:
+    return " ".join(
         [
             event.gc_kind,
             event.cause or "",
@@ -524,7 +602,6 @@ def _event_matches(event: GCEvent, query: str) -> bool:
             Path(event.source_file).name if event.source_file else "",
         ]
     ).casefold()
-    return query in haystack
 
 
 def list_kinds(choice: QComboBox, events: list[GCEvent]) -> None:
@@ -608,7 +685,7 @@ def _event_columns() -> list[Column[GCEvent]]:
         Column(
             "Flags",
             lambda event: ", ".join(event_flags(event)) or "-",
-            lambda event: ", ".join(event_flags(event)),
+            lambda event: ", ".join(flags) if (flags := event_flags(event)) else None,
             is_number=False,
         ),
         Column("JVM run", lambda event: str(event.segment), lambda event: event.segment),

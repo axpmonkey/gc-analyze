@@ -82,8 +82,13 @@ def main() -> int:
         details = error.read_text(encoding="utf-8") if error.exists() else "no error text"
         print(f"The program ended with exit code {finished.returncode}: {details}")
         return 1
-    if (folder / "window.png").stat().st_size == 0:
-        print("The picture of the window is empty")
+    picture = folder / "window.png"
+    if not picture.is_file() or picture.stat().st_size == 0:
+        print("The picture of the window is missing or empty")
+        return 1
+    markdown = folder / "report.md"
+    if not markdown.is_file() or "# GC Analysis Report" not in markdown.read_text(encoding="utf-8"):
+        print("The Markdown report is missing or invalid")
         return 1
     if "<svg" not in (folder / "report.html").read_text(encoding="utf-8"):
         print("The HTML report has no timeline")

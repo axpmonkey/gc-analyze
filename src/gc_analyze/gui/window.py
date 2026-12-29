@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -44,7 +45,7 @@ from ..analysis import format_duration
 from ..atomic import write_text_atomic
 from ..findings import report_status
 from ..jvm_config import parse_size_argument
-from ..models import DiagnosticThresholds, GCEvent
+from ..models import DiagnosticThresholds, GCEvent, SideRecord
 from ..outputs import AnalysisReport, build_report
 from ..pipeline import AnalysisResult, analyze_loaded, load_files, parse_time_option
 from ..report import format_status_pill
@@ -64,10 +65,23 @@ from .choices import (
     THRESHOLD_KEY,
     Theme,
 )
-from .pages import CausesPage, EventsPage, MemoryPage, PausesPage, SummaryPage
+from .pages import (
+    CausesPage,
+    EventsPage,
+    LogContextTask,
+    MemoryPage,
+    PausesPage,
+    SummaryPage,
+    should_load_context_async,
+)
 from .series import TimelineData, build_timeline_data
 from .style import ChoiceBox, Switch, style_sheet
-from .tables import format_event_details, read_event_log_context
+from .tables import (
+    format_event_details,
+    format_safepoint_details,
+    read_event_log_context,
+    read_log_context_at,
+)
 from .timeline import Timeline
 
 SHOWN_SETTING = "timeline/shown"
@@ -270,28 +284,51 @@ class LoadedAnalysis:
 
 @dataclass(frozen=True, slots=True)
 class TimeRange:
-    """Part of a log, in whole seconds since the Unix epoch."""
+    """Part of a log, in seconds since the Unix epoch (whole seconds for spans >= 2 s)."""
 
-    start: int
-    end: int
+    start: float
+    end: float
     zone: timezone
+    end_zone: timezone | None = None
 
     @classmethod
-    def around(cls, low: float, high: float, utc_offset_seconds: float) -> TimeRange:
-        """The whole seconds that contain ``low`` to ``high``."""
+    def around(
+        cls,
+        low: float,
+        high: float,
+        utc_offset_seconds: float,
+        end_utc_offset_seconds: float | None = None,
+    ) -> TimeRange:
+        """Whole seconds containing ``low``..``high`` for multi-second spans, else exact ms."""
         zone = timezone(timedelta(seconds=utc_offset_seconds)) if utc_offset_seconds else UTC
-        return cls(math.floor(low), math.ceil(high), zone)
+        end_offset = (
+            utc_offset_seconds if end_utc_offset_seconds is None else end_utc_offset_seconds
+        )
+        end_zone = timezone(timedelta(seconds=end_offset)) if end_offset else UTC
+        if high - low < 2.0:
+            start_s = math.floor(low * 1000) / 1000.0
+            end_s = math.ceil(high * 1000) / 1000.0
+            if end_s <= start_s:
+                end_s = start_s + 0.001
+            return cls(start_s, end_s, zone, end_zone)
+        return cls(float(math.floor(low)), float(math.ceil(high)), zone, end_zone)
 
     def times(self) -> tuple[datetime, datetime]:
-        """Start and end in the log's time zone."""
+        """Start and end in the log's time zone(s)."""
         return (
             datetime.fromtimestamp(self.start, self.zone),
-            datetime.fromtimestamp(self.end, self.zone),
+            datetime.fromtimestamp(self.end, self.end_zone or self.zone),
         )
 
     def describe(self) -> str:
-        """'2026-01-07 09:20:00 to 2026-01-07 10:15:00'."""
-        return " to ".join(f"{moment:%Y-%m-%d %H:%M:%S}" for moment in self.times())
+        """'2026-01-07 09:20:00 to 2026-01-07 10:15:00' (includes ms for sub-second spans)."""
+        start_dt, end_dt = self.times()
+        if start_dt.microsecond or end_dt.microsecond:
+            return " to ".join(
+                f"{moment:%Y-%m-%d %H:%M:%S}.{moment.microsecond // 1000:03d}"
+                for moment in (start_dt, end_dt)
+            )
+        return " to ".join(f"{moment:%Y-%m-%d %H:%M:%S}" for moment in (start_dt, end_dt))
 
 
 class AnalysisSignals(QObject):
@@ -324,9 +361,16 @@ class AnalysisTask(QRunnable):
         self._settings = analysis_settings or AnalysisSettings()
         self._loaded_files = loaded_files
         self._signature = signature
+        self._cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        """Request early abort when superseded or when the window closes."""
+        self._cancelled.set()
 
     @override
     def run(self) -> None:
+        if self._cancelled.is_set():
+            return
         try:
             max_heap_bytes, jvm_start, thresholds = self._settings.resolve(self._workload)
             start = end = None
@@ -337,6 +381,8 @@ class AnalysisTask(QRunnable):
                 if self._loaded_files is not None
                 else load_files(self._paths, jvm_start=jvm_start)
             )
+            if self._cancelled.is_set():
+                return
             result = analyze_loaded(
                 files,
                 segment=self._segment,
@@ -345,6 +391,8 @@ class AnalysisTask(QRunnable):
                 thresholds=thresholds,
                 max_heap_bytes=max_heap_bytes,
             )
+            if self._cancelled.is_set():
+                return
             if not result.events:
                 raise ValueError("No GC pauses in this range")
             loaded = LoadedAnalysis(
@@ -355,11 +403,14 @@ class AnalysisTask(QRunnable):
                 self._settings.jvm_start_text,
             )
         except (ValueError, OSError) as exc:
-            self.signals.failed.emit(self._request, str(exc))
+            if not self._cancelled.is_set():
+                self.signals.failed.emit(self._request, str(exc))
         except Exception as exc:  # a worker must report every failure or the window waits on
-            self.signals.failed.emit(self._request, f"Unexpected {type(exc).__name__}: {exc}")
+            if not self._cancelled.is_set():
+                self.signals.failed.emit(self._request, f"Unexpected {type(exc).__name__}: {exc}")
         else:
-            self.signals.finished.emit(self._request, loaded)
+            if not self._cancelled.is_set():
+                self.signals.finished.emit(self._request, loaded)
 
 
 def current_theme() -> Theme:
@@ -426,6 +477,9 @@ class MainWindow(QMainWindow):
         self._whole_log: LoadedAnalysis | None = None  # to go back to without reading it again
         self._cached_files: tuple[PathsSignature, str, list[LoadedFile]] | None = None
         self._tasks: dict[int, AnalysisTask] = {}
+        self._log_request = 0
+        self._log_tasks: dict[int, LogContextTask] = {}
+        self._current_workload = "server"
         self._changing_choices = False
 
         self.setWindowTitle("gc-analyze")
@@ -499,6 +553,7 @@ class MainWindow(QMainWindow):
         self.status.setObjectName("status")
         self.timeline.pause_described.connect(self.readout.setText)
         self.timeline.pause_selected.connect(self._inspect_pause)
+        self.timeline.safepoint_selected.connect(self._inspect_safepoint)
         self.timeline.selection_changed.connect(self._selection_updated)
 
         self._build_pause_inspector()
@@ -693,11 +748,43 @@ class MainWindow(QMainWindow):
         self.selection_readout.setText(text)
         self.selection_readout.setVisible(bool(text))
 
+    def _load_inspector_log(
+        self, details: str, source_file: str | None, line_number: int | None
+    ) -> None:
+        self._log_request += 1
+        request = self._log_request
+        self.inspector_details.setText(details)
+        self.inspector_frame.setVisible(True)
+        if should_load_context_async(source_file):
+            self.inspector_log.setPlainText("Loading raw GC log lines…")
+            task = LogContextTask(request, source_file, line_number)
+            task.signals.loaded.connect(self._inspector_log_ready)
+            self._log_tasks[request] = task
+            QThreadPool.globalInstance().start(task)
+        else:
+            self.inspector_log.setPlainText(read_log_context_at(source_file, line_number))
+
+    @Slot(int, str)
+    def _inspector_log_ready(self, request: int, text: str) -> None:
+        self._log_tasks.pop(request, None)
+        if request == self._log_request:
+            self.inspector_log.setPlainText(text)
+
     @Slot(object)
     def _inspect_pause(self, event: GCEvent) -> None:
-        self.inspector_details.setText(format_event_details(event))
-        self.inspector_log.setPlainText(read_event_log_context(event))
-        self.inspector_frame.setVisible(True)
+        if not should_load_context_async(event.source_file):
+            self._log_request += 1
+            self.inspector_details.setText(format_event_details(event))
+            self.inspector_log.setPlainText(read_event_log_context(event))
+            self.inspector_frame.setVisible(True)
+            return
+        self._load_inspector_log(format_event_details(event), event.source_file, event.line_number)
+
+    @Slot(object)
+    def _inspect_safepoint(self, record: SideRecord) -> None:
+        self._load_inspector_log(
+            format_safepoint_details(record), record.source_file, record.line_number
+        )
 
     def _label_choices(self, data: TimelineData) -> None:
         """Name, color and enable each checkbox for the log on screen."""
@@ -741,8 +828,13 @@ class MainWindow(QMainWindow):
         self.settings_action.setText(
             "Settings… *" if self._analysis_settings.has_overrides() else "Settings…"
         )
-        if self._paths and not self._loading:
-            self.open_logs(self._paths, segment=str(self.run_choice.currentData() or "latest"))
+        if self._paths:
+            segment = (
+                self._requested_segment
+                if self._loading
+                else str(self.run_choice.currentData() or self._selected_segment or "latest")
+            )
+            self.open_logs(self._paths, segment=segment)
 
     # ---------------------------------------------------------------- opening logs
 
@@ -758,6 +850,8 @@ class MainWindow(QMainWindow):
     ) -> None:
         """Analyze ``paths``, or one time range of them, in the background and show the result."""
         self._request += 1
+        for pending_task in self._tasks.values():
+            pending_task.cancel()
         self._paths = paths
         self._requested_segment = segment
         self._requested_range = time_range
@@ -844,7 +938,11 @@ class MainWindow(QMainWindow):
         data, visible = self.timeline.data, self.timeline.zoomed_range()
         if data is None or visible is None or not data.wall_clock:
             return
-        time_range = TimeRange.around(*visible, data.utc_offset_at(visible[0]))
+        time_range = TimeRange.around(
+            *visible,
+            data.utc_offset_at(visible[0]),
+            data.utc_offset_at(visible[1]),
+        )
         self.open_logs(self._paths, str(self.run_choice.currentData()), time_range)
 
     @Slot()
@@ -916,13 +1014,13 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("gc-analyze")
         self.analysis_failed.emit(text)
 
-    def _fill_tabs(self, report: AnalysisReport) -> None:
+    def _fill_tabs(self, report: AnalysisReport, *, preserve_filters: bool = False) -> None:
         theme = self.timeline.theme
         self.summary_page.show_report(report, theme)
         self.pauses_page.show_report(report, theme)
         self.causes_page.show_report(report, theme)
         self.memory_page.show_report(report, theme)
-        self.events_page.show_report(report, theme)
+        self.events_page.show_report(report, theme, preserve_filters=preserve_filters)
 
     @Slot(object)
     def _show_pause(self, event: GCEvent) -> None:
@@ -944,7 +1042,8 @@ class MainWindow(QMainWindow):
         )
         if not name:
             return
-        path = Path(name)
+        raw_path = Path(name)
+        path = raw_path
         expected_suffix = EXPORT_SUFFIXES.get(chosen)
         allowed = (".html", ".htm") if expected_suffix == ".html" else (expected_suffix,)
         if (
@@ -953,6 +1052,16 @@ class MainWindow(QMainWindow):
             and (not path.suffix or path.suffix.lower() in {".html", ".htm", ".md", ".json"})
         ):
             path = path.with_suffix(expected_suffix)
+        if path != raw_path and path.exists():
+            answer = QMessageBox.question(
+                self,
+                "Export report",
+                f"{path.name} already exists. Replace it?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
         fmt = (
             "html"
             if chosen in (HTML_FILES, HTML_NO_NAMES_FILES)
@@ -1007,6 +1116,17 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _workload_chosen(self) -> None:
+        # Validate against custom threshold overrides before discarding the current report.
+        chosen = self.workload_choice.currentText()
+        try:
+            self._analysis_settings.resolve(chosen)
+        except ValueError as exc:
+            self.workload_choice.setCurrentText(self._current_workload)
+            self.readout.setText(
+                f"Cannot switch to {chosen!r} with current Settings overrides: {exc}"
+            )
+            return
+        self._current_workload = chosen
         # Rebuild the whole run so leaving a zoomed range cannot restore stale limits.
         if self._paths and not self._loading:
             self.open_logs(self._paths, segment=str(self.run_choice.currentData() or "latest"))
@@ -1022,6 +1142,9 @@ class MainWindow(QMainWindow):
     def _color_scheme_changed(self) -> None:
         self._apply_theme(current_theme())
         self.timeline.set_theme(current_theme())
+        self.select_range_action.blockSignals(True)
+        self.select_range_action.setChecked(self.timeline.selected_range() is not None)
+        self.select_range_action.blockSignals(False)
         if self.report is not None:
             pause_kind = self.pauses_page.kind.currentText()
             pause_mode = self.pauses_page.bucket_mode.currentText()
@@ -1030,7 +1153,7 @@ class MainWindow(QMainWindow):
             event_kind = self.events_page.kind.currentText()
             event_filter = self.events_page.quick_filter.currentText()
             event_search = self.events_page.search_box.text()
-            self._fill_tabs(self.report)
+            self._fill_tabs(self.report, preserve_filters=True)
             if self.pauses_page.kind.findText(pause_kind) >= 0:
                 self.pauses_page.kind.setCurrentText(pause_kind)
             if self.pauses_page.bucket_mode.findText(pause_mode) >= 0:
@@ -1044,10 +1167,14 @@ class MainWindow(QMainWindow):
             if self.events_page.quick_filter.findText(event_filter) >= 0:
                 self.events_page.quick_filter.setCurrentText(event_filter)
             self.events_page.search_box.setText(event_search)
+            self.events_page.apply_filters()
 
     @override
     def closeEvent(self, event: QCloseEvent) -> None:
         self._request += 1
+        self._log_request += 1
+        for pending_task in self._tasks.values():
+            pending_task.cancel()
         QThreadPool.globalInstance().waitForDone()
         super().closeEvent(event)
 

@@ -18,6 +18,7 @@ from .analysis import (
     is_heap_pressure_full_gc,
 )
 from .coverage import TRUNCATION_TAIL_LINES, find_truncated_final_record, is_gc_candidate_line
+from .events import OLD_AFTER_ABOVE_CAPACITY
 from .models import GCEvent, JVMRestart
 from .reader import open_log
 from .segments import LoadedFile
@@ -65,17 +66,25 @@ def _lines_before(loaded: LoadedFile, positions: set[int]) -> dict[int, list[tup
 def unfinished_records(ranges: RunRanges, runs: list[int]) -> dict[int, str]:
     """For each of ``runs`` whose log stops in the middle of a collection, that record."""
     ends = {run: ranges[run][-1] for run in runs if ranges.get(run)}
+    cached_tails: dict[tuple[int, int], list[tuple[int, str]]] = {}
     by_file: dict[int, tuple[LoadedFile, set[int]]] = {}
     for loaded, _, end in ends.values():
-        by_file.setdefault(id(loaded), (loaded, set()))[1].add(end)
-    tails = {key: _lines_before(loaded, wanted) for key, (loaded, wanted) in by_file.items()}
+        cached = loaded.facts.boundary_tails.get(end)
+        if cached is not None:
+            cached_tails[(id(loaded), end)] = [
+                (index, line.rstrip("\r\n")) for index, line in cached
+            ]
+        else:
+            by_file.setdefault(id(loaded), (loaded, set()))[1].add(end)
+    disk_tails = {key: _lines_before(loaded, wanted) for key, (loaded, wanted) in by_file.items()}
     parsed_by_file = {
-        key: {(event.line_number or 0) - 1 for event in loaded.events}
-        for key, (loaded, _) in by_file.items()
+        id(loaded): {(event.line_number or 0) - 1 for event in loaded.events}
+        for loaded, _, _ in ends.values()
     }
     records: dict[int, str] = {}
     for run, (loaded, start, end) in ends.items():
-        tail = [(index, line) for index, line in tails[id(loaded)][end] if index >= start]
+        raw_tail = cached_tails.get((id(loaded), end)) or disk_tails[id(loaded)][end]
+        tail = [(index, line) for index, line in raw_tail if index >= start]
         while tail and not tail[-1][1].strip():
             tail.pop()
         while tail and _is_startup_line(tail[-1][1]) and not is_gc_candidate_line(tail[-1][1]):
@@ -149,7 +158,17 @@ def _restart(
         restart.heap_after_kb = sized.heap_after_kb
         if max_heap_kb and sized.heap_after_kb <= max_heap_kb:
             restart.heap_after_pct = sized.heap_after_kb / max_heap_kb * 100
-    if (old := next((e for e in reversed(before) if e.old_after_kb is not None), None)) is not None:
+    if (
+        old := next(
+            (
+                e
+                for e in reversed(before)
+                if e.old_after_kb is not None
+                and OLD_AFTER_ABOVE_CAPACITY not in e.data_inconsistencies
+            ),
+            None,
+        )
+    ) is not None:
         restart.old_after_kb = old.old_after_kb
         capacity = max_heap_kb if is_g1 else old.old_total_kb
         if capacity and old.old_after_kb is not None and old.old_after_kb <= capacity:
